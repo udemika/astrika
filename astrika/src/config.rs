@@ -12,8 +12,12 @@ pub struct UserRecord {
     pub enabled: bool,
     pub password: String,
     pub token: String,
+    pub utype: i64,
     pub is_admin: bool,
     pub expire: Option<f64>,
+    pub ip: Vec<String>,
+    pub conlimit: usize,
+    pub packages: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +36,7 @@ pub struct ConfigSnapshot {
     pub port: u16,
     pub auth_enabled: bool,
     pub auth_x_real_ip: bool,
+    pub auth_promo: String,
     pub ip_allow: Vec<String>,
     pub ip_deny: Vec<String>,
     pub token_deny: HashSet<String>,
@@ -63,6 +68,11 @@ impl ConfigSnapshot {
         let auth = raw.get("auth");
         let auth_enabled = get_bool_field(auth, "enable", false);
         let auth_x_real_ip = get_bool_field(auth, "x_real_ip", false);
+        let auth_promo = auth
+            .and_then(|a| a.get("promo"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
         let ip_allow = parse_string_list(auth.and_then(|a| a.get("http_ip_allow")));
         let ip_deny = parse_string_list(auth.and_then(|a| a.get("http_ip_deny")));
         let token_deny: HashSet<String> =
@@ -89,24 +99,36 @@ impl ConfigSnapshot {
                     .unwrap_or("")
                     .to_string();
                 let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                let utype_admin = match u.get("type") {
-                    Some(Value::Number(n)) => n.as_i64() == Some(1),
-                    Some(Value::String(s)) => s == "1",
-                    _ => false,
+                let explicit_type = match u.get("type") {
+                    Some(Value::Number(n)) => n.as_i64(),
+                    Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+                    _ => None,
                 };
-                let is_admin = role == "admin" || utype_admin;
-                let expire = u.get("expire").and_then(|v| v.as_f64());
+                let utype = match explicit_type {
+                    Some(t @ (1 | 2 | 3)) => t,
+                    _ => {
+                        if role == "admin" {
+                            1
+                        } else if role == "observer" {
+                            2
+                        } else {
+                            3
+                        }
+                    }
+                };
+                let is_admin = utype == 1;
+                let expire = u.get("expire").and_then(val_as_f64);
+                let ip = parse_string_list(u.get("ip"));
+                let conlimit = match u.get("conlimit") {
+                    Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+                    Some(Value::String(s)) => s.trim().parse::<usize>().unwrap_or(0),
+                    _ => 0,
+                };
+                let packages = parse_string_list(u.get("packages"));
 
-                if enabled {
-                    if !token.is_empty() {
-                        token_index.entry(token.clone()).or_insert_with(|| login.clone());
-                    }
-                    // Plaintext password can also match token if not pbkdf2
-                    if !password.is_empty() && !password.starts_with("pbkdf2_sha256$") {
-                        token_index
-                            .entry(password.clone())
-                            .or_insert_with(|| login.clone());
-                    }
+                // Strictly index user.token ONLY (never index user.password as a URL token!)
+                if enabled && !token.is_empty() {
+                    token_index.entry(token.clone()).or_insert_with(|| login.clone());
                 }
                 users_index.insert(
                     login.clone(),
@@ -114,8 +136,12 @@ impl ConfigSnapshot {
                         enabled,
                         password,
                         token,
+                        utype,
                         is_admin,
                         expire,
+                        ip,
+                        conlimit,
+                        packages,
                     },
                 );
             }
@@ -195,7 +221,7 @@ impl ConfigSnapshot {
             .unwrap_or("Astrika IPTV Playlist")
             .to_string();
         let http_play_hls = get_bool_field(settings, "http_play_hls", false);
-        let http_play_stream = get_bool_field(settings, "http_play_stream", true);
+        let http_play_stream = get_bool_field(settings, "http_play_stream", false);
 
         let mut extra_ports: Vec<u16> = extra_ports_set.into_iter().collect();
         extra_ports.sort_unstable();
@@ -207,6 +233,7 @@ impl ConfigSnapshot {
             port,
             auth_enabled,
             auth_x_real_ip,
+            auth_promo,
             ip_allow,
             ip_deny,
             token_deny,
@@ -304,9 +331,6 @@ pub fn default_cfg_obj(port: u16, host: &str) -> Value {
         "make_stream": [],
         "categories": [],
         "servers": [],
-        "softcam": [],
-        "cas": [],
-        "dvb_tune": [],
         "settings": {},
         "hls": {}
     })
@@ -381,7 +405,12 @@ pub fn validate_config(raw: &Value) -> Result<Value, String> {
         out.insert("users".to_string(), def["users"].clone());
     }
 
-    for arr_key in ["make_stream", "categories", "servers", "softcam", "cas", "dvb_tune"] {
+    // Silently strip legacy DVB satellite & SoftCAM/Newcamd/CAS keys on upgrade
+    out.remove("softcam");
+    out.remove("cas");
+    out.remove("dvb_tune");
+
+    for arr_key in ["make_stream", "categories", "servers"] {
         if !out.get(arr_key).is_some_and(|v| v.is_array()) {
             out.insert(arr_key.to_string(), json!([]));
         }
@@ -610,10 +639,14 @@ mod tests {
         let cfg = json!({
             "port": 8080,
             "host": "0.0.0.0",
-            "auth": { "enable": true, "http_ip_allow": ["127.0.0.1"] },
+            "auth": { "enable": true, "http_ip_allow": ["127.0.0.1"], "promo": "promo1" },
             "users": {
-                "admin": { "role": "admin", "enable": true, "password": "secret", "token": "tok123" }
+                "admin": { "role": "admin", "enable": true, "password": "secret", "token": "tok123" },
+                "viewer": { "type": 3, "enable": true, "token": "viewtok", "ip": "10.0.0.0/8", "conlimit": 2, "packages": ["Sports"] }
             },
+            "softcam": [{ "id": "sc1", "type": "newcamd" }],
+            "cas": [{ "id": "c1" }],
+            "dvb_tune": [{ "id": "a0" }],
             "make_stream": [
                 {
                     "id": "ch1",
@@ -625,10 +658,26 @@ mod tests {
             ]
         });
         let validated = validate_config(&cfg).unwrap();
+        assert!(validated.get("softcam").is_none());
+        assert!(validated.get("cas").is_none());
+        assert!(validated.get("dvb_tune").is_none());
+
         let snap = ConfigSnapshot::from_value(validated.clone(), 1);
         assert_eq!(snap.port, 8080);
         assert!(snap.auth_enabled);
+        assert_eq!(snap.auth_promo, "promo1");
+        assert!(!snap.http_play_stream);
+        assert!(!snap.http_play_hls);
         assert_eq!(snap.token_index.get("tok123").map(|s| s.as_str()), Some("admin"));
+        assert_eq!(snap.token_index.get("viewtok").map(|s| s.as_str()), Some("viewer"));
+        // Password must NEVER be indexed in token_index
+        assert!(snap.token_index.get("secret").is_none());
+        let viewer = snap.users_index.get("viewer").unwrap();
+        assert_eq!(viewer.utype, 3);
+        assert!(!viewer.is_admin);
+        assert_eq!(viewer.conlimit, 2);
+        assert_eq!(viewer.ip, vec!["10.0.0.0/8"]);
+        assert_eq!(viewer.packages, vec!["Sports"]);
         assert!(snap.streams_index.contains_key("ch1"));
         assert_eq!(snap.extra_ports, vec![9000]);
 

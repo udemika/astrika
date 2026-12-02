@@ -1,4 +1,4 @@
-use crate::config::ConfigSnapshot;
+use crate::config::{ConfigSnapshot, UserRecord};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use dashmap::DashMap;
@@ -9,7 +9,7 @@ use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -26,27 +26,49 @@ const AUTH_GLOB_LIM: usize = 300;
 pub struct AuthResult {
     pub ok: bool,
     pub admin: bool,
+    pub utype: i64,
+    pub want_basic: bool,
     pub status: u16,
     pub login: String,
     pub detail: String,
 }
 
 impl AuthResult {
-    pub fn allow(login: String, admin: bool) -> Self {
+    pub fn allow_typed(login: String, utype: i64) -> Self {
         Self {
             ok: true,
-            admin,
+            admin: utype == 1,
+            utype,
+            want_basic: false,
             status: 200,
             login,
             detail: String::new(),
         }
     }
 
+    pub fn allow(login: String, admin: bool) -> Self {
+        Self::allow_typed(login, if admin { 1 } else { 2 })
+    }
+
     pub fn deny(status: u16, detail: &str) -> Self {
         Self {
             ok: false,
             admin: false,
+            utype: 0,
+            want_basic: false,
             status,
+            login: String::new(),
+            detail: detail.to_string(),
+        }
+    }
+
+    pub fn unauthorized(detail: &str) -> Self {
+        Self {
+            ok: false,
+            admin: false,
+            utype: 0,
+            want_basic: true,
+            status: 401,
             login: String::new(),
             detail: detail.to_string(),
         }
@@ -199,6 +221,40 @@ impl AuthManager {
         valid
     }
 
+    fn check_user_policy(
+        &self,
+        u: &UserRecord,
+        host: &str,
+        active_conns: usize,
+        rate_limit: bool,
+    ) -> Option<AuthResult> {
+        if !u.enabled {
+            if rate_limit {
+                self.record_failure(host);
+            }
+            return Some(AuthResult::deny(403, "User disabled"));
+        }
+        if let Some(exp) = u.expire {
+            let now_wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            if exp > 0.0 && now_wall > exp {
+                if rate_limit {
+                    self.record_failure(host);
+                }
+                return Some(AuthResult::deny(403, "Account expired"));
+            }
+        }
+        if !u.ip.is_empty() && !ip_matches(host, &u.ip) {
+            return Some(AuthResult::deny(403, "IP address not allowed"));
+        }
+        if u.conlimit > 0 && active_conns >= u.conlimit {
+            return Some(AuthResult::deny(403, "Connection limit reached"));
+        }
+        None
+    }
+
     pub async fn check_identity(
         &self,
         cfg: &ConfigSnapshot,
@@ -239,14 +295,11 @@ impl AuthManager {
             }
             return AuthResult::deny(403, "Forbidden");
         }
-        let expected = if !u.password.is_empty() {
-            u.password.as_str()
-        } else {
-            u.token.as_str()
-        };
-        if !self
-            .verify_password_cached(pass, expected, cfg.generation)
-            .await
+        // Strictly match password ONLY (never fall back to user.token for login:password auth)
+        if u.password.is_empty()
+            || !self
+                .verify_password_cached(pass, &u.password, cfg.generation)
+                .await
         {
             if rate_limit {
                 self.record_failure(host);
@@ -262,10 +315,10 @@ impl AuthManager {
                 if rate_limit {
                     self.record_failure(host);
                 }
-                return AuthResult::deny(403, "Forbidden");
+                return AuthResult::deny(403, "Account expired");
             }
         }
-        AuthResult::allow(login.to_string(), u.is_admin)
+        AuthResult::allow_typed(login.to_string(), u.utype)
     }
 
     pub async fn require_auth(
@@ -287,11 +340,18 @@ impl AuthManager {
         if ui_req && creds.is_none() {
             return AuthResult::deny(403, "Forbidden");
         }
-        self.check_identity(cfg, creds.as_deref(), remote_ip, ui_req, true)
-            .await
+        let res = self
+            .check_identity(cfg, creds.as_deref(), remote_ip, ui_req, true)
+            .await;
+        // Type 3 (User / stream viewer) is strictly blocked from Control Panel / API
+        if res.ok && !res.login.is_empty() && res.utype == 3 {
+            return AuthResult::deny(403, "Control panel access denied for stream user");
+        }
+        res
     }
 
-    pub async fn require_media_auth(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn require_media_auth<F>(
         &self,
         cfg: &ConfigSnapshot,
         remote_ip: &str,
@@ -300,10 +360,11 @@ impl AuthManager {
         query: &str,
         authorization: Option<&str>,
         cookie: Option<&str>,
-        user_agent: &str,
-        has_sec_fetch_mode: bool,
-        x_ui_auth: Option<&str>,
-    ) -> AuthResult {
+        active_conns_for: F,
+    ) -> AuthResult
+    where
+        F: Fn(&str) -> usize,
+    {
         let mut host = remote_ip.to_string();
         if cfg.auth_x_real_ip {
             if let Some(rip) = x_real_ip.filter(|s| !s.is_empty()) {
@@ -316,58 +377,116 @@ impl AuthManager {
             return AuthResult::deny(403, "IP address denied");
         }
 
-        let token = query_get(query, "token").or_else(|| query_get(query, "auth"));
-        if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        // 1. Check ?auth=login:password or ?auth=TOKEN (Astra Cesbo compatible)
+        if let Some(auth_v) = query_get(query, "auth").filter(|s| !s.is_empty()) {
+            if cfg.token_deny.contains(&auth_v) {
+                return AuthResult::deny(403, "Token denied");
+            }
+            if auth_v.contains(':') {
+                let res = self
+                    .check_identity(cfg, Some(&auth_v), &host, true, true)
+                    .await;
+                if res.ok {
+                    if let Some(u) = cfg.users_index.get(&res.login) {
+                        if let Some(denial) =
+                            self.check_user_policy(u, &host, active_conns_for(&res.login), true)
+                        {
+                            return denial;
+                        }
+                    }
+                    return res;
+                }
+                if cfg.auth_enabled {
+                    return res;
+                }
+            } else {
+                // ?auth=TOKEN (no colon): treat strictly as token
+                if self.is_blocked(&host) {
+                    return AuthResult::deny(429, "Too many failed authentication attempts");
+                }
+                if let Some(login) = cfg.token_index.get(&auth_v) {
+                    if let Some(u) = cfg.users_index.get(login) {
+                        if !u.token.is_empty() && constant_time_str_eq(&auth_v, &u.token) {
+                            if let Some(denial) =
+                                self.check_user_policy(u, &host, active_conns_for(login), true)
+                            {
+                                return denial;
+                            }
+                            return AuthResult::allow_typed(login.clone(), u.utype);
+                        }
+                    }
+                }
+                if cfg.auth_enabled {
+                    self.record_failure(&host);
+                    return AuthResult::deny(403, "Forbidden");
+                }
+            }
+        }
+
+        // 2. Check ?token=TOKEN (strictly matches user.token ONLY, never user.password!)
+        if let Some(tok) = query_get(query, "token").filter(|s| !s.is_empty()) {
             if cfg.token_deny.contains(&tok) {
                 return AuthResult::deny(403, "Token denied");
             }
-            if tok.contains(':') {
-                let res = self
-                    .check_identity(cfg, Some(&tok), &host, true, true)
-                    .await;
-                if res.ok || cfg.auth_enabled {
-                    return res;
-                }
+            if self.is_blocked(&host) {
+                return AuthResult::deny(429, "Too many failed authentication attempts");
             }
-            // O(1) exact token lookup (fixes C-version O(N)*PBKDF2 DoS!)
             if let Some(login) = cfg.token_index.get(&tok) {
                 if let Some(u) = cfg.users_index.get(login) {
-                    if u.enabled {
-                        return AuthResult::allow(login.clone(), u.is_admin);
+                    if !u.token.is_empty() && constant_time_str_eq(&tok, &u.token) {
+                        if let Some(denial) =
+                            self.check_user_policy(u, &host, active_conns_for(login), true)
+                        {
+                            return denial;
+                        }
+                        return AuthResult::allow_typed(login.clone(), u.utype);
                     }
                 }
             }
             if cfg.auth_enabled {
+                self.record_failure(&host);
                 return AuthResult::deny(403, "Forbidden");
             }
         }
 
-        if !cfg.auth_enabled {
-            if let Some(creds) = authorization.and_then(extract_basic) {
-                let res = self
-                    .check_identity(cfg, Some(&creds), &host, true, false)
-                    .await;
-                if res.ok {
+        // 3. Check Authorization: Basic (http://login:password@host:port/...) or Cookie: auth
+        let hdr_creds = authorization
+            .and_then(extract_basic)
+            .or_else(|| cookie.and_then(extract_cookie_auth));
+        if let Some(creds) = hdr_creds {
+            let res = self
+                .check_identity(cfg, Some(&creds), &host, true, cfg.auth_enabled)
+                .await;
+            if res.ok {
+                if let Some(u) = cfg.users_index.get(&res.login) {
+                    if let Some(denial) =
+                        self.check_user_policy(u, &host, active_conns_for(&res.login), cfg.auth_enabled)
+                    {
+                        return denial;
+                    }
+                }
+                return res;
+            }
+            if cfg.auth_enabled {
+                if res.status == 429 {
                     return res;
                 }
+                return AuthResult::unauthorized("Invalid credentials");
             }
-            return AuthResult::allow(String::new(), false);
         }
 
+        // 4. Auth disabled -> allow anonymous
+        if !cfg.auth_enabled {
+            return AuthResult::allow_typed(String::new(), 0);
+        }
+
+        // 5. Global IP allowlist
         if ip_matches(&host, &cfg.ip_allow) {
-            return AuthResult::allow(String::new(), false);
+            return AuthResult::allow_typed(String::new(), 0);
         }
 
-        self.require_auth(
-            cfg,
-            &host,
-            authorization,
-            cookie,
-            user_agent,
-            has_sec_fetch_mode,
-            x_ui_auth,
-        )
-        .await
+        // 6. Unauthenticated when auth is enabled -> 401 Basic Auth challenge (Astra Cesbo)
+        AuthResult::unauthorized("Authentication required")
     }
 }
 
@@ -533,21 +652,38 @@ pub fn query_has(query: &str, key: &str) -> bool {
     false
 }
 
+fn normalize_ip_str(raw: &str) -> &str {
+    let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Some(v4) = s.strip_prefix("::ffff:").or_else(|| s.strip_prefix("::FFFF:")) {
+        if v4.parse::<Ipv4Addr>().is_ok() {
+            return v4;
+        }
+    }
+    s
+}
+
 pub fn ip_matches(host: &str, rules: &[String]) -> bool {
     if rules.is_empty() {
         return false;
     }
-    let ip_v4 = host.parse::<Ipv4Addr>().ok();
+    let norm_host = normalize_ip_str(host);
+    let ip_v4 = norm_host.parse::<Ipv4Addr>().ok();
+    let ip_v6 = norm_host.parse::<Ipv6Addr>().ok();
     for rule in rules {
-        let r = rule.trim();
+        let r = normalize_ip_str(rule);
         if r.is_empty() {
             continue;
         }
-        if r == "*" || r == host {
+        if r == "*" || r.eq_ignore_ascii_case(norm_host) {
             return true;
         }
-        if let (Some(ip), Some((net_s, bits_s))) = (ip_v4, r.split_once('/')) {
-            if let (Ok(net), Ok(bits)) = (net_s.parse::<Ipv4Addr>(), bits_s.parse::<u32>()) {
+        if let Some((net_s, bits_s)) = r.split_once('/') {
+            let net_clean = normalize_ip_str(net_s);
+            if let (Some(ip), Ok(net), Ok(bits)) = (
+                ip_v4,
+                net_clean.parse::<Ipv4Addr>(),
+                bits_s.parse::<u32>(),
+            ) {
                 if bits <= 32 {
                     let mask = if bits == 0 {
                         0u32
@@ -558,10 +694,89 @@ pub fn ip_matches(host: &str, rules: &[String]) -> bool {
                         return true;
                     }
                 }
+            } else if let (Some(ip), Ok(net), Ok(bits)) = (
+                ip_v6,
+                net_clean.parse::<Ipv6Addr>(),
+                bits_s.parse::<u32>(),
+            ) {
+                if bits <= 128 {
+                    let mask = if bits == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - bits)
+                    };
+                    if (u128::from(ip) & mask) == (u128::from(net) & mask) {
+                        return true;
+                    }
+                }
             }
         }
     }
     false
+}
+
+/// Checks if a user's `packages` list allows viewing `stream_cfg`.
+/// Empty login (anonymous/IP-allowed) or empty packages list permits all streams.
+pub fn user_allows_stream(cfg: &ConfigSnapshot, login: &str, stream_cfg: &Value) -> bool {
+    if login.is_empty() {
+        return true;
+    }
+    let Some(u) = cfg.users_index.get(login) else {
+        return true;
+    };
+    if u.packages.is_empty() {
+        return true;
+    }
+    let sid = stream_cfg.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let groups = stream_cfg.get("groups").and_then(|v| v.as_object());
+    for pkg in &u.packages {
+        let p = pkg.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !sid.is_empty() && p.eq_ignore_ascii_case(sid) {
+            return true;
+        }
+        if let Some(gmap) = groups {
+            for (k, v) in gmap {
+                if p.eq_ignore_ascii_case(k) {
+                    return true;
+                }
+                if let Some(vs) = v.as_str() {
+                    if p.eq_ignore_ascii_case(vs) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn encode_qs_val(s: &str, allow_colon: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (allow_colon && b == b':')
+        {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// Safely propagates `?token=...` or `?auth=...` into generated playlists and HLS segments.
+pub fn build_auth_qs(query: &str) -> String {
+    if let Some(tok) = query_get(query, "token").filter(|s| !s.is_empty()) {
+        return format!("?token={}", encode_qs_val(&tok, false));
+    }
+    if let Some(auth) = query_get(query, "auth").filter(|s| !s.is_empty()) {
+        return format!("?auth={}", encode_qs_val(&auth, true));
+    }
+    String::new()
 }
 
 pub fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -586,6 +801,8 @@ pub fn parse_string_list(v: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{validate_config, ConfigSnapshot};
+    use serde_json::json;
 
     #[tokio::test]
     async fn pbkdf2_hash_verify_and_cache_invalidation() {
@@ -607,11 +824,18 @@ mod tests {
 
     #[test]
     fn ip_cidr_matching() {
-        let rules = vec!["10.0.0.0/8".to_string(), "192.168.1.5".to_string()];
+        let rules = vec![
+            "10.0.0.0/8".to_string(),
+            "192.168.1.5".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
         assert!(ip_matches("10.12.34.56", &rules));
+        assert!(ip_matches("::ffff:10.12.34.56", &rules));
         assert!(ip_matches("192.168.1.5", &rules));
         assert!(!ip_matches("192.168.1.6", &rules));
         assert!(!ip_matches("172.16.0.1", &rules));
+        assert!(ip_matches("2001:db8::1", &rules));
+        assert!(!ip_matches("2001:db9::1", &rules));
     }
 
     #[test]
@@ -623,5 +847,122 @@ mod tests {
         }
         assert!(mgr.is_blocked("1.2.3.4"));
         assert!(!mgr.is_blocked("5.6.7.8"));
+    }
+
+    #[tokio::test]
+    async fn media_auth_token_login_basic_policies_and_type3_block() {
+        let cfg = validate_config(&json!({
+            "port": 8000,
+            "auth": { "enable": true },
+            "users": {
+                "admin": { "type": 1, "enable": true, "password": "AdminPass1234" },
+                "viewer": {
+                    "type": 3,
+                    "enable": true,
+                    "password": "ViewerPass1234",
+                    "token": "tok_viewer_999",
+                    "ip": "10.0.0.0/8",
+                    "conlimit": 1,
+                    "packages": ["Sports"]
+                },
+                "tokonly": {
+                    "type": 3,
+                    "enable": true,
+                    "token": "only_tok_abc"
+                },
+                "expired": {
+                    "type": 3,
+                    "enable": true,
+                    "token": "exp_tok",
+                    "expire": 1000000
+                }
+            }
+        }))
+        .unwrap();
+        let snap = ConfigSnapshot::from_value(cfg, 1);
+        let mgr = AuthManager::new();
+
+        // 1. Unauthenticated -> 401 Basic challenge
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "", None, None, |_| 0)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 401);
+        assert!(r.want_basic);
+
+        // 2. Password MUST NOT work as ?token=
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "token=AdminPass1234", None, None, |_| 0)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 403);
+
+        // 3. Valid ?token= with matching IP & conlimit
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "token=tok_viewer_999", None, None, |_| 0)
+            .await;
+        assert!(r.ok);
+        assert_eq!(r.login, "viewer");
+
+        // 4. ?token= rejected when IP doesn't match user.ip
+        let r = mgr
+            .require_media_auth(&snap, "192.168.1.9", None, None, "token=tok_viewer_999", None, None, |_| 0)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 403);
+
+        // 5. ?token= rejected when conlimit reached
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "token=tok_viewer_999", None, None, |_| 1)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 403);
+
+        // 6. ?auth=login:password works
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "auth=viewer:ViewerPass1234", None, None, |_| 0)
+            .await;
+        assert!(r.ok);
+        assert_eq!(r.login, "viewer");
+
+        // 7. Basic Auth works
+        let basic = format!("Basic {}", B64.encode("viewer:ViewerPass1234"));
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "", Some(&basic), None, |_| 0)
+            .await;
+        assert!(r.ok);
+        assert_eq!(r.login, "viewer");
+
+        // 8. Token-only user cannot log in via login:token as password
+        let bad_basic = format!("Basic {}", B64.encode("tokonly:only_tok_abc"));
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "", Some(&bad_basic), None, |_| 0)
+            .await;
+        assert!(!r.ok);
+
+        // 9. Expired user rejected
+        let r = mgr
+            .require_media_auth(&snap, "10.1.2.3", None, None, "token=exp_tok", None, None, |_| 0)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 403);
+
+        // 10. Type 3 blocked from control panel require_auth
+        let r = mgr
+            .require_auth(&snap, "10.1.2.3", Some(&basic), None, "curl/8.0", false, None)
+            .await;
+        assert!(!r.ok);
+        assert_eq!(r.status, 403);
+
+        // 11. Package filtering
+        let sport_ch = json!({ "id": "ch1", "groups": { "Cat": "Sports" } });
+        let news_ch = json!({ "id": "ch2", "groups": { "Cat": "News" } });
+        assert!(user_allows_stream(&snap, "viewer", &sport_ch));
+        assert!(!user_allows_stream(&snap, "viewer", &news_ch));
+        assert!(user_allows_stream(&snap, "admin", &news_ch));
+
+        // 12. Query propagation sanitizes injection characters
+        assert_eq!(build_auth_qs("token=abc\r\nX-Bad:1"), "?token=abc%0D%0AX-Bad%3A1");
+        assert_eq!(build_auth_qs("auth=viewer:pass123"), "?auth=viewer:pass123");
     }
 }

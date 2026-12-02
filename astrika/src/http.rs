@@ -1,5 +1,6 @@
 use crate::auth::{
-    hash_password_async, query_get, query_has, valid_login, valid_password, AuthManager,
+    build_auth_qs, hash_password_async, query_get, query_has, user_allows_stream, valid_login,
+    valid_password, AuthManager,
 };
 use crate::channel::{
     hls_out_activate, next_session_id, now_unix_secs, ActiveSession, Channel, ChannelMap,
@@ -23,7 +24,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, ETAG,
-    SEC_WEBSOCKET_ACCEPT, UPGRADE, USER_AGENT,
+    SEC_WEBSOCKET_ACCEPT, UPGRADE, USER_AGENT, WWW_AUTHENTICATE,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -805,13 +806,11 @@ async fn handle_request(
         auth_hdr: auth_hdr.as_deref(),
         cookie_hdr: cookie_hdr.as_deref(),
         ua_hdr: &ua_hdr,
-        has_sec_fetch,
-        x_ui_auth: x_ui_auth.as_deref(),
         if_none_match: if_none_match.as_deref(),
         head_only,
     };
 
-    // Global playlists
+    // Global playlists (strictly gated inside serve_* on http_play_stream / http_play_hls)
     if path == "/playlist.m3u8" || path == "/playlist.m3u" {
         return serve_m3u_playlist(&state, &media_ctx).await;
     }
@@ -819,7 +818,7 @@ async fn handle_request(
         return serve_xspf_playlist(&state, &media_ctx).await;
     }
 
-    // /play/cluster/{srv}/{id}...
+    // /play/cluster/{srv}/{id}... (global HTTP Play)
     if let Some(rest) = path.strip_prefix("/play/cluster/") {
         if let Some((skey, tail)) = rest.split_once('/') {
             if !skey.is_empty() {
@@ -828,16 +827,16 @@ async fn handle_request(
         }
     }
 
-    // /play/{id}...
+    // /play/{id}... (global HTTP Play)
     if let Some(tail) = path.strip_prefix("/play/") {
         return dispatch_media_tail(&state, &media_ctx, tail, None).await;
     }
 
-    // /live/{id}...
+    // /live/{id}... — explicit per-stream HTTP outputs ALWAYS work even when global HTTP Play is off
     if let Some(tail) = path.strip_prefix("/live/") {
-        if let Some((osid, omode, oseg)) = resolve_http_output(&state, &path, listen_port) {
+        if let Some((osid, omode, oseg, obase)) = resolve_http_output(&state, &path, listen_port) {
             return match omode {
-                1 => handle_media_play_hls(&state, &media_ctx, &osid, None).await,
+                1 => handle_media_play_hls(&state, &media_ctx, &osid, None, Some(&obase)).await,
                 2 => handle_media_play_seg(&state, &media_ctx, &osid, &oseg, None).await,
                 _ => handle_media_play_ts(&state, &media_ctx, &osid, None).await,
             };
@@ -859,30 +858,39 @@ async fn handle_request(
         }
     }
 
-    // Custom HTTP outputs
-    if let Some((osid, omode, oseg)) = resolve_http_output(&state, &path, listen_port) {
+    // Explicit per-stream HTTP outputs ALWAYS work even when global HTTP Play is off
+    if let Some((osid, omode, oseg, obase)) = resolve_http_output(&state, &path, listen_port) {
         return match omode {
-            1 => handle_media_play_hls(&state, &media_ctx, &osid, None).await,
+            1 => handle_media_play_hls(&state, &media_ctx, &osid, None, Some(&obase)).await,
             2 => handle_media_play_seg(&state, &media_ctx, &osid, &oseg, None).await,
             _ => handle_media_play_ts(&state, &media_ctx, &osid, None).await,
         };
     }
 
-    // Direct /{id}.m3u8, /{id}/index.m3u8, /{id}.ts
+    // Direct fallback /{id}.m3u8, /{id}/index.m3u8, /{id}.ts (strictly gated by HTTP Play flags)
     if let Some(rest) = path.strip_prefix('/') {
         let snap = state.config();
         if let Some(id) = rest.strip_suffix(".m3u8") {
             if !id.contains('/') && snap.streams_index.contains_key(id) {
-                return handle_media_play_hls(&state, &media_ctx, id, None).await;
+                if !snap.http_play_hls {
+                    return detail_resp(StatusCode::NOT_FOUND, "HLS playback is disabled", None);
+                }
+                return handle_media_play_hls(&state, &media_ctx, id, None, None).await;
             }
         }
         if let Some(id) = rest.strip_suffix("/index.m3u8") {
             if !id.contains('/') && snap.streams_index.contains_key(id) {
-                return handle_media_play_hls(&state, &media_ctx, id, None).await;
+                if !snap.http_play_hls {
+                    return detail_resp(StatusCode::NOT_FOUND, "HLS playback is disabled", None);
+                }
+                return handle_media_play_hls(&state, &media_ctx, id, None, None).await;
             }
         }
         if let Some(id) = rest.strip_suffix(".ts") {
             if !id.contains('/') && snap.streams_index.contains_key(id) {
+                if !snap.http_play_stream {
+                    return detail_resp(StatusCode::NOT_FOUND, "HTTP TS playback is disabled", None);
+                }
                 return handle_media_play_ts(&state, &media_ctx, id, None).await;
             }
         }
@@ -947,8 +955,6 @@ struct MediaReqCtx<'a> {
     auth_hdr: Option<&'a str>,
     cookie_hdr: Option<&'a str>,
     ua_hdr: &'a str,
-    has_sec_fetch: bool,
-    x_ui_auth: Option<&'a str>,
     if_none_match: Option<&'a str>,
     head_only: bool,
 }
@@ -956,6 +962,7 @@ struct MediaReqCtx<'a> {
 async fn check_media_auth(
     state: &AppState,
     ctx: &MediaReqCtx<'_>,
+    check_conlimit: bool,
 ) -> crate::auth::AuthResult {
     let snap = state.config();
     state
@@ -968,11 +975,54 @@ async fn check_media_auth(
             ctx.query,
             ctx.auth_hdr,
             ctx.cookie_hdr,
-            ctx.ua_hdr,
-            ctx.has_sec_fetch,
-            ctx.x_ui_auth,
+            |login| {
+                if !check_conlimit || login.is_empty() {
+                    return 0;
+                }
+                state
+                    .sessions
+                    .iter()
+                    .filter(|e| e.value().login == login)
+                    .count()
+            },
         )
         .await
+}
+
+fn media_auth_deny_resp(ar: &crate::auth::AuthResult) -> Response<RespBody> {
+    if ar.want_basic {
+        let body = serde_json::to_vec(&json!({ "detail": ar.detail })).unwrap_or_default();
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(CONTENT_TYPE, "application/json")
+            .header(WWW_AUTHENTICATE, "Basic realm=\"Astra\"")
+            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(full_body(body))
+            .unwrap();
+    }
+    detail_resp(
+        StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
+        &ar.detail,
+        if ar.status == 429 { Some("60") } else { None },
+    )
+}
+
+fn lookup_stream_cfg(state: &AppState, snap: &ConfigSnapshot, rsid: &str) -> Option<Value> {
+    if let Some(v) = snap.streams_index.get(rsid) {
+        return Some(v.clone());
+    }
+    state
+        .cluster_streams
+        .read()
+        .get(rsid)
+        .map(|cs| cs.cfg.clone())
+}
+
+fn resolve_promo_stream(state: &AppState, snap: &ConfigSnapshot) -> Option<String> {
+    if snap.auth_promo.is_empty() {
+        return None;
+    }
+    state.resolve_stream_id(&snap.auth_promo, None)
 }
 
 async fn dispatch_media_tail(
@@ -981,16 +1031,29 @@ async fn dispatch_media_tail(
     tail: &str,
     host_hint: Option<&str>,
 ) -> Response<RespBody> {
+    let snap = state.config();
     if let Some((sid, seg_name)) = tail.split_once("/segment/") {
         if !seg_name.is_empty() {
+            if !snap.http_play_hls {
+                return detail_resp(StatusCode::NOT_FOUND, "HLS playback is disabled", None);
+            }
             return handle_media_play_seg(state, ctx, sid, seg_name, host_hint).await;
         }
     }
     if let Some(sid) = tail.strip_suffix("/index.m3u8") {
-        return handle_media_play_hls(state, ctx, sid, host_hint).await;
+        if !snap.http_play_hls {
+            return detail_resp(StatusCode::NOT_FOUND, "HLS playback is disabled", None);
+        }
+        return handle_media_play_hls(state, ctx, sid, host_hint, None).await;
     }
     if let Some(sid) = tail.strip_suffix(".m3u8") {
-        return handle_media_play_hls(state, ctx, sid, host_hint).await;
+        if !snap.http_play_hls {
+            return detail_resp(StatusCode::NOT_FOUND, "HLS playback is disabled", None);
+        }
+        return handle_media_play_hls(state, ctx, sid, host_hint, None).await;
+    }
+    if !snap.http_play_stream {
+        return detail_resp(StatusCode::NOT_FOUND, "HTTP TS playback is disabled", None);
     }
     let sid = tail.strip_suffix(".ts").unwrap_or(tail);
     handle_media_play_ts(state, ctx, sid, host_hint).await
@@ -1013,7 +1076,7 @@ fn match_http_output_routes(
     routes: &[crate::config::HttpOutputRoute],
     path: &str,
     req_port: u16,
-) -> Option<(String, u8, String)> {
+) -> Option<(String, u8, String, String)> {
     for route in routes {
         if route.port != req_port {
             continue;
@@ -1024,29 +1087,34 @@ fn match_http_output_routes(
                     && (path == format!("{}.m3u8", base_rp)
                         || path == format!("{}/index.m3u8", base_rp)))
             {
-                return Some((route.stream_id.clone(), 1, String::new()));
+                return Some((route.stream_id.clone(), 1, String::new(), base_rp.to_string()));
             }
             if !base_rp.is_empty() {
                 if let Some(seg) = path.strip_prefix(&format!("{}/segment/", base_rp)) {
                     if !seg.is_empty() {
-                        return Some((route.stream_id.clone(), 2, seg.to_string()));
+                        return Some((
+                            route.stream_id.clone(),
+                            2,
+                            seg.to_string(),
+                            base_rp.to_string(),
+                        ));
                     }
                 }
                 if path == base_rp {
-                    return Some((route.stream_id.clone(), 0, String::new()));
+                    return Some((route.stream_id.clone(), 0, String::new(), base_rp.to_string()));
                 }
             }
         } else {
             let rp = route.path.trim_end_matches('/');
             if path == route.path || path == rp {
-                return Some((route.stream_id.clone(), 0, String::new()));
+                return Some((route.stream_id.clone(), 0, String::new(), rp.to_string()));
             }
             if path == format!("{}.m3u8", rp) || path == format!("{}/index.m3u8", rp) {
-                return Some((route.stream_id.clone(), 1, String::new()));
+                return Some((route.stream_id.clone(), 1, String::new(), rp.to_string()));
             }
             if let Some(seg) = path.strip_prefix(&format!("{}/segment/", rp)) {
                 if !seg.is_empty() {
-                    return Some((route.stream_id.clone(), 2, seg.to_string()));
+                    return Some((route.stream_id.clone(), 2, seg.to_string(), rp.to_string()));
                 }
             }
         }
@@ -1054,7 +1122,11 @@ fn match_http_output_routes(
     None
 }
 
-fn resolve_http_output(state: &AppState, path: &str, req_port: u16) -> Option<(String, u8, String)> {
+fn resolve_http_output(
+    state: &AppState,
+    path: &str,
+    req_port: u16,
+) -> Option<(String, u8, String, String)> {
     let snap = state.config();
     match_http_output_routes(&snap.http_outputs, path, req_port)
 }
@@ -1065,16 +1137,31 @@ async fn handle_media_play_ts(
     sid: &str,
     host_hint: Option<&str>,
 ) -> Response<RespBody> {
-    let ar = check_media_auth(state, ctx).await;
-    if !ar.ok {
-        return detail_resp(
-            StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
-            &ar.detail,
-            None,
-        );
-    }
-    let Some(rsid) = state.resolve_stream_id(sid, host_hint) else {
-        return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+    let snap = state.config();
+    let ar = check_media_auth(state, ctx, !ctx.head_only).await;
+    let rsid = if !ar.ok {
+        if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+            promo_id
+        } else {
+            return media_auth_deny_resp(&ar);
+        }
+    } else {
+        let Some(resolved) = state.resolve_stream_id(sid, host_hint) else {
+            return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+        };
+        if let Some(scfg) = lookup_stream_cfg(state, &snap, &resolved) {
+            if !user_allows_stream(&snap, &ar.login, &scfg) {
+                if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+                    promo_id
+                } else {
+                    return detail_resp(StatusCode::FORBIDDEN, "Package access denied", None);
+                }
+            } else {
+                resolved
+            }
+        } else {
+            resolved
+        }
     };
     let Some(ch) = state.ensure_channel_started(&rsid) else {
         return detail_resp(StatusCode::CONFLICT, "Stream disabled or has no input", None);
@@ -1251,17 +1338,33 @@ async fn handle_media_play_hls(
     ctx: &MediaReqCtx<'_>,
     sid: &str,
     host_hint: Option<&str>,
+    out_base: Option<&str>,
 ) -> Response<RespBody> {
-    let ar = check_media_auth(state, ctx).await;
-    if !ar.ok {
-        return detail_resp(
-            StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
-            &ar.detail,
-            None,
-        );
-    }
-    let Some(rsid) = state.resolve_stream_id(sid, host_hint) else {
-        return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+    let snap = state.config();
+    let ar = check_media_auth(state, ctx, false).await;
+    let rsid = if !ar.ok {
+        if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+            promo_id
+        } else {
+            return media_auth_deny_resp(&ar);
+        }
+    } else {
+        let Some(resolved) = state.resolve_stream_id(sid, host_hint) else {
+            return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+        };
+        if let Some(scfg) = lookup_stream_cfg(state, &snap, &resolved) {
+            if !user_allows_stream(&snap, &ar.login, &scfg) {
+                if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+                    promo_id
+                } else {
+                    return detail_resp(StatusCode::FORBIDDEN, "Package access denied", None);
+                }
+            } else {
+                resolved
+            }
+        } else {
+            resolved
+        }
     };
     if query_has(ctx.query, "udp") {
         return detail_resp(
@@ -1271,13 +1374,16 @@ async fn handle_media_play_hls(
         );
     }
 
-    let tqs = query_get(ctx.query, "token")
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("?token={}", t))
-        .unwrap_or_default();
+    let tqs = build_auth_qs(ctx.query);
 
     if query_has(ctx.query, "ts") {
-        let body = format!("#EXTM3U\n/play/{}{}\n", rsid, tqs);
+        if out_base.is_none() && !snap.http_play_stream {
+            return detail_resp(StatusCode::NOT_FOUND, "HTTP TS playback is disabled", None);
+        }
+        let body = match out_base {
+            Some(b) => format!("#EXTM3U\n{}{}\n", b, tqs),
+            None => format!("#EXTM3U\n/play/{}{}\n", rsid, tqs),
+        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "audio/x-mpegurl")
@@ -1286,12 +1392,19 @@ async fn handle_media_play_hls(
             .unwrap();
     }
 
+    let seg_prefix = match out_base {
+        Some(b) if !b.is_empty() => format!("{}/segment/", b),
+        _ => format!("/play/{}/segment/", rsid),
+    };
+
     // Fast-path for cluster channels: proxy HLS playlist directly from remote cluster node!
     // Eliminates double-buffering and 2-6s local re-segmentation delay (0 extra local RAM).
     let cluster_info = state.cluster_streams.read().get(&rsid).cloned();
     if let Some(cs) = cluster_info {
         if cs.remote_hls_enabled {
-            if let Some(resp) = proxy_cluster_hls_playlist(state, &cs, &rsid, ctx, &tqs).await {
+            if let Some(resp) =
+                proxy_cluster_hls_playlist(state, &cs, &seg_prefix, ctx, &tqs).await
+            {
                 return resp;
             }
         }
@@ -1347,8 +1460,7 @@ async fn handle_media_play_hls(
     }
     ch.nwaiters.fetch_sub(1, Ordering::Relaxed);
 
-    let pre = format!("/play/{}/segment/", rsid);
-    let Some((body, etag)) = ch.render_hls_playlist(&pre, &tqs) else {
+    let Some((body, etag)) = ch.render_hls_playlist(&seg_prefix, &tqs) else {
         return detail_resp(
             StatusCode::SERVICE_UNAVAILABLE,
             "HLS segments not yet available",
@@ -1389,16 +1501,31 @@ async fn handle_media_play_seg(
     seg_name: &str,
     host_hint: Option<&str>,
 ) -> Response<RespBody> {
-    let ar = check_media_auth(state, ctx).await;
-    if !ar.ok {
-        return detail_resp(
-            StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
-            &ar.detail,
-            None,
-        );
-    }
-    let Some(rsid) = state.resolve_stream_id(sid, host_hint) else {
-        return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+    let snap = state.config();
+    let ar = check_media_auth(state, ctx, false).await;
+    let rsid = if !ar.ok {
+        if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+            promo_id
+        } else {
+            return media_auth_deny_resp(&ar);
+        }
+    } else {
+        let Some(resolved) = state.resolve_stream_id(sid, host_hint) else {
+            return detail_resp(StatusCode::NOT_FOUND, "Stream not found", None);
+        };
+        if let Some(scfg) = lookup_stream_cfg(state, &snap, &resolved) {
+            if !user_allows_stream(&snap, &ar.login, &scfg) {
+                if let Some(promo_id) = resolve_promo_stream(state, &snap) {
+                    promo_id
+                } else {
+                    return detail_resp(StatusCode::FORBIDDEN, "Package access denied", None);
+                }
+            } else {
+                resolved
+            }
+        } else {
+            resolved
+        }
     };
 
     // Fast-path for cluster HLS segments: proxy directly over warm Keep-Alive pool (0 local RAM)
@@ -1432,7 +1559,7 @@ async fn handle_media_play_seg(
         .unwrap()
 }
 
-fn rewrite_cluster_hls_playlist(raw: &str, rsid: &str, tqs: &str) -> String {
+fn rewrite_cluster_hls_playlist(raw: &str, seg_prefix: &str, tqs: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 256);
     for line in raw.lines() {
         let tr = line.trim();
@@ -1444,9 +1571,7 @@ fn rewrite_cluster_hls_playlist(raw: &str, rsid: &str, tqs: &str) -> String {
         let no_q = tr.split('?').next().unwrap_or(tr);
         let seg_name = no_q.rsplit('/').next().unwrap_or(no_q);
         if !seg_name.is_empty() && seg_name.ends_with(".ts") {
-            out.push_str("/play/");
-            out.push_str(rsid);
-            out.push_str("/segment/");
+            out.push_str(seg_prefix);
             out.push_str(seg_name);
             out.push_str(tqs);
             out.push('\n');
@@ -1461,7 +1586,7 @@ fn rewrite_cluster_hls_playlist(raw: &str, rsid: &str, tqs: &str) -> String {
 async fn proxy_cluster_hls_playlist(
     state: &AppState,
     cs: &ClusterStream,
-    rsid: &str,
+    seg_prefix: &str,
     ctx: &MediaReqCtx<'_>,
     tqs: &str,
 ) -> Option<Response<RespBody>> {
@@ -1512,7 +1637,7 @@ async fn proxy_cluster_hls_playlist(
     if !text.contains("#EXTM3U") {
         return None;
     }
-    let rewritten = rewrite_cluster_hls_playlist(&text, rsid, tqs);
+    let rewritten = rewrite_cluster_hls_playlist(&text, seg_prefix, tqs);
     let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -1593,42 +1718,44 @@ fn playlist_base_url(ctx: &MediaReqCtx<'_>, default_port: u16) -> String {
 }
 
 async fn serve_m3u_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Response<RespBody> {
-    let ar = check_media_auth(state, ctx).await;
-    if !ar.ok {
-        return detail_resp(
-            StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
-            &ar.detail,
-            None,
-        );
+    let snap = state.config();
+    if !snap.http_play_stream && !snap.http_play_hls {
+        return detail_resp(StatusCode::NOT_FOUND, "HTTP Play is disabled", None);
     }
     if query_has(ctx.query, "udp") {
         return detail_resp(
-            StatusCode::NOT_IMPLEMENTED,
+            StatusCode::NOT_FOUND,
             "UDP playlist discovery is not supported",
             None,
         );
     }
-    let snap = state.config();
-    let use_hls = query_has(ctx.query, "hls")
-        || (!query_has(ctx.query, "ts") && snap.http_play_hls && !snap.http_play_stream);
-    let use_ts = query_has(ctx.query, "ts");
-    let token = query_get(ctx.query, "token").unwrap_or_default();
-    let tqs = if token.is_empty() {
-        String::new()
-    } else {
-        format!("?token={}", token)
-    };
+    let want_hls = query_has(ctx.query, "hls");
+    let want_ts = query_has(ctx.query, "ts");
+    if want_hls && !snap.http_play_hls {
+        return detail_resp(StatusCode::NOT_FOUND, "HLS playlist is disabled", None);
+    }
+    if want_ts && !snap.http_play_stream {
+        return detail_resp(StatusCode::NOT_FOUND, "HTTP TS playlist is disabled", None);
+    }
+
+    let ar = check_media_auth(state, ctx, false).await;
+    if !ar.ok {
+        return media_auth_deny_resp(&ar);
+    }
+
+    let use_hls = want_hls || (!want_ts && snap.http_play_hls && !snap.http_play_stream);
+    let tqs = build_auth_qs(ctx.query);
     let base = playlist_base_url(ctx, snap.port);
     let suffix = if use_hls {
-        ".m3u8"
-    } else if use_ts {
+        "/index.m3u8"
+    } else if want_ts {
         ".ts"
     } else {
         ""
     };
 
     let cgen = state.cluster_gen.load(Ordering::Relaxed);
-    let cache_key = format!("m3u|{}|{}|{}", base, suffix, tqs);
+    let cache_key = format!("m3u|{}|{}|{}|{}", base, suffix, tqs, ar.login);
     if let Some(entry) = state.playlist_cache.get(&cache_key) {
         if entry.0 == snap.generation && entry.1 == cgen {
             return Response::builder()
@@ -1662,6 +1789,9 @@ async fn serve_m3u_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Response
 
     for s in &items {
         if !s.is_object() || !get_bool_field(Some(s), "enable", true) {
+            continue;
+        }
+        if !user_allows_stream(&snap, &ar.login, s) {
             continue;
         }
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1699,7 +1829,7 @@ async fn serve_m3u_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Response
     }
 
     let bytes = Bytes::from(out);
-    if state.playlist_cache.len() > 32 {
+    if state.playlist_cache.len() > 64 {
         state.playlist_cache.clear();
     }
     state
@@ -1735,22 +1865,21 @@ fn xml_escape(s: &str) -> String {
 }
 
 async fn serve_xspf_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Response<RespBody> {
-    let ar = check_media_auth(state, ctx).await;
-    if !ar.ok {
-        return detail_resp(
-            StatusCode::from_u16(ar.status).unwrap_or(StatusCode::FORBIDDEN),
-            &ar.detail,
-            None,
-        );
-    }
     let snap = state.config();
-    let token = query_get(ctx.query, "token").unwrap_or_default();
-    let tqs = if token.is_empty() {
-        String::new()
-    } else {
-        format!("?token={}", token)
-    };
+    if !snap.http_play_stream && !snap.http_play_hls {
+        return detail_resp(StatusCode::NOT_FOUND, "HTTP Play is disabled", None);
+    }
+    let ar = check_media_auth(state, ctx, false).await;
+    if !ar.ok {
+        return media_auth_deny_resp(&ar);
+    }
+    let tqs = build_auth_qs(ctx.query);
     let base = playlist_base_url(ctx, snap.port);
+    let suffix = if !snap.http_play_stream && snap.http_play_hls {
+        "/index.m3u8"
+    } else {
+        ""
+    };
 
     let mut out = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist xmlns=\"http://xspf.org/ns/0/\" version=\"1\">\n  <title>{}</title>\n  <trackList>\n",
@@ -1769,6 +1898,9 @@ async fn serve_xspf_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Respons
         if !s.is_object() || !get_bool_field(Some(s), "enable", true) {
             continue;
         }
+        if !user_allows_stream(&snap, &ar.login, s) {
+            continue;
+        }
         let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if sid.is_empty() {
             continue;
@@ -1778,7 +1910,7 @@ async fn serve_xspf_playlist(state: &AppState, ctx: &MediaReqCtx<'_>) -> Respons
             .and_then(|v| v.as_str())
             .filter(|n| !n.is_empty())
             .unwrap_or(sid);
-        let loc = format!("{}/play/{}{}", base, sid, tqs);
+        let loc = format!("{}/play/{}{}{}", base, sid, suffix, tqs);
         out.push_str(&format!(
             "    <track><title>{}</title><location>{}</location></track>\n",
             xml_escape(name),
@@ -1885,7 +2017,6 @@ async fn handle_control_api(
                 "commit": "astrika-rust",
                 "uptime": now_unix_secs() - state.started_wall,
                 "observer": !ar.admin,
-                "dvb_list": [],
                 "net_list": [],
                 "sessions_count": scount,
                 "system": {
@@ -1952,8 +2083,8 @@ async fn handle_control_api(
             return json_resp(StatusCode::OK, &json!({ "scan-init": "ok", "id": scan_id }));
         }
         return detail_resp(
-            StatusCode::NOT_IMPLEMENTED,
-            "DVB hardware operations are not implemented",
+            StatusCode::BAD_REQUEST,
+            "Only stream:// analyzer scan is supported",
             None,
         );
     }
@@ -1963,13 +2094,6 @@ async fn handle_control_api(
         return json_resp(
             StatusCode::OK,
             &json!({ "scan-kill": "ok", "success": true }),
-        );
-    }
-    if cmd.starts_with("scan-") || cmd == "restart-adapter" {
-        return detail_resp(
-            StatusCode::NOT_IMPLEMENTED,
-            "DVB hardware operations are not implemented",
-            None,
         );
     }
     if cmd == "close-session" {
@@ -2124,12 +2248,17 @@ async fn handle_control_api(
             };
             let mut data = up.clone();
             let req_id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let req_old = body.get("old_id").and_then(|v| v.as_str()).unwrap_or("");
             let dat_id = data
                 .get("id")
                 .or_else(|| data.get("login"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let is_rem = get_bool_field(Some(&data), "remove", get_bool_field(Some(&body), "remove", false));
+            let is_rem = get_bool_field(
+                Some(&data),
+                "remove",
+                get_bool_field(Some(&body), "remove", false),
+            );
             let sid = if !dat_id.is_empty() && dat_id != "-" {
                 dat_id.to_string()
             } else {
@@ -2138,7 +2267,9 @@ async fn handle_control_api(
             if !valid_login(&sid) {
                 return detail_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid login", None);
             }
-            let old_id = if !req_id.is_empty() && req_id != "-" {
+            let old_id = if !req_old.is_empty() && req_old != "-" {
+                req_old.to_string()
+            } else if !req_id.is_empty() && req_id != "-" {
                 req_id.to_string()
             } else {
                 sid.clone()
@@ -2166,10 +2297,37 @@ async fn handle_control_api(
                                         revoke_logins.push(sid.clone());
                                     }
                                 }
+                            } else if k == "token" {
+                                if let Some(ts) = v.as_str() {
+                                    let trimmed = ts.trim();
+                                    if trimmed.is_empty() {
+                                        mo.remove("token");
+                                    } else {
+                                        mo.insert("token".to_string(), json!(trimmed));
+                                    }
+                                } else if v.is_null() {
+                                    mo.remove("token");
+                                }
                             } else {
                                 mo.insert(k.clone(), v.clone());
                             }
                         }
+                    }
+                    // Require at least a password OR a token (never silently default to "admin")
+                    let has_pw = merged
+                        .get("password")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                    let has_tok = merged
+                        .get("token")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_pw && !has_tok {
+                        return detail_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Password or token is required",
+                            None,
+                        );
                     }
                     if old_id != sid {
                         users.remove(&old_id);
@@ -2217,8 +2375,8 @@ async fn handle_control_api(
         }
         "set-config" => {
             let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            if key.is_empty() {
-                return detail_resp(StatusCode::UNPROCESSABLE_ENTITY, "key required", None);
+            if key.is_empty() || matches!(key, "softcam" | "cas" | "dvb_tune") {
+                return detail_resp(StatusCode::UNPROCESSABLE_ENTITY, "Invalid key", None);
             }
             let dp = body.get("data");
             let rem = get_bool_field(Some(&body), "remove", false)
@@ -2236,13 +2394,12 @@ async fn handle_control_api(
                 event["data"] = d;
             }
         }
-        "set-category" | "set-server" | "set-softcam" | "set-cas" | "set-adapter" => {
+        "set-category" | "set-server" => {
             let name = &cmd[4..];
             let ckey = match name {
                 "category" => "categories",
                 "server" => "servers",
-                "adapter" => "dvb_tune",
-                other => other,
+                _ => unreachable!(),
             };
             let Some(dp) = body.get(name).filter(|v| v.is_object()) else {
                 return detail_resp(
@@ -2252,71 +2409,41 @@ async fn handle_control_api(
                 );
             };
             let mut data = dp.clone();
-            let is_rem = get_bool_field(Some(&data), "remove", get_bool_field(Some(&body), "remove", false));
+            let is_rem = get_bool_field(
+                Some(&data),
+                "remove",
+                get_bool_field(Some(&body), "remove", false),
+            );
             let values = config
                 .get_mut(ckey)
                 .and_then(|v| v.as_array_mut())
                 .expect("validated array");
 
-            if name == "category" || name == "server" {
-                let idv = body.get("id").or_else(|| data.get("id"));
-                let idx_opt = idv.and_then(|v| match v {
-                    Value::Number(n) => n.as_u64().map(|x| x as usize),
-                    Value::String(s) if !s.is_empty() && s != "-" => s.parse::<usize>().ok(),
-                    _ => None,
-                });
-                if let Some(idx) = idx_opt {
-                    if idx >= values.len() {
-                        return detail_resp(StatusCode::NOT_FOUND, "Entry not found", None);
-                    }
-                    if is_rem {
-                        data["remove"] = json!(true);
-                        values.remove(idx);
-                    } else {
-                        values[idx] = data.clone();
-                    }
-                    event["id"] = json!(idx);
-                } else if is_rem {
-                    return detail_resp(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Removal requires id",
-                        None,
-                    );
-                } else {
-                    values.push(data.clone());
+            let idv = body.get("id").or_else(|| data.get("id"));
+            let idx_opt = idv.and_then(|v| match v {
+                Value::Number(n) => n.as_u64().map(|x| x as usize),
+                Value::String(s) if !s.is_empty() && s != "-" => s.parse::<usize>().ok(),
+                _ => None,
+            });
+            if let Some(idx) = idx_opt {
+                if idx >= values.len() {
+                    return detail_resp(StatusCode::NOT_FOUND, "Entry not found", None);
                 }
-            } else {
-                let req_id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let dat_id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let chosen = if is_rem {
-                    if !req_id.is_empty() && req_id != "-" { req_id } else { dat_id }
-                } else if !dat_id.is_empty() && dat_id != "-" {
-                    dat_id
-                } else {
-                    req_id
-                };
-                let sid = if chosen.is_empty() || chosen == "-" {
-                    gen_uuid_hex(6)
-                } else {
-                    chosen.to_string()
-                };
-                let old_sid = if !req_id.is_empty() && req_id != "-" {
-                    req_id.to_string()
-                } else {
-                    sid.clone()
-                };
-                data["id"] = json!(sid);
-                values.retain(|el| {
-                    let eid = el.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    eid != sid && eid != old_sid
-                });
                 if is_rem {
                     data["remove"] = json!(true);
+                    values.remove(idx);
                 } else {
-                    values.push(data.clone());
+                    values[idx] = data.clone();
                 }
-                event["id"] = json!(old_sid);
-                result["configuration_only"] = json!(true);
+                event["id"] = json!(idx);
+            } else if is_rem {
+                return detail_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Removal requires id",
+                    None,
+                );
+            } else {
+                values.push(data.clone());
             }
             event[name] = data;
         }
@@ -2414,15 +2541,11 @@ async fn handle_account_change(
     let Some(u) = snap.users_index.get(&ar.login) else {
         return detail_resp(StatusCode::FORBIDDEN, "User not found", None);
     };
-    let expected = if !u.password.is_empty() {
-        &u.password
-    } else {
-        &u.token
-    };
-    if !state
-        .auth
-        .verify_password_cached(cur_pass, expected, snap.generation)
-        .await
+    if u.password.is_empty()
+        || !state
+            .auth
+            .verify_password_cached(cur_pass, &u.password, snap.generation)
+            .await
     {
         state.auth.record_failure(remote_ip);
         return detail_resp(StatusCode::FORBIDDEN, "Current password is incorrect", None);
@@ -2734,11 +2857,12 @@ async fn run_ws_session(
                         }
                         if is_cluster {
                             if scope == "auth" {
-                                // Validate local admin auth for cluster WS as well
+                                // Validate local admin/observer auth for cluster WS as well (block Type 3)
                                 let auth_s = val.get("auth").and_then(|v| v.as_str());
                                 let snap = state.config();
                                 let res = state.auth.check_identity(&snap, auth_s, &remote_ip, false, true).await;
-                                if !res.ok && snap.auth_enabled {
+                                let blocked_viewer = res.ok && !res.login.is_empty() && res.utype == 3;
+                                if blocked_viewer || (!res.ok && snap.auth_enabled) {
                                     let _ = sink.send(Message::Text("{\"scope\":\"auth\",\"authorized\":false}".into())).await;
                                     continue;
                                 }
@@ -2756,7 +2880,7 @@ async fn run_ws_session(
                         let auth_s = val.get("auth").and_then(|v| v.as_str());
                         let snap = state.config();
                         let res = state.auth.check_identity(&snap, auth_s, &remote_ip, false, true).await;
-                        if !res.ok {
+                        if !res.ok || (!res.login.is_empty() && res.utype == 3) {
                             authed = false;
                             let _ = sink.send(Message::Text("{\"scope\":\"auth\",\"authorized\":false}".into())).await;
                         } else {
@@ -3320,40 +3444,135 @@ mod tests {
 
         assert_eq!(
             match_http_output_routes(&routes, "/curent/index.m3u8", 8000),
-            Some(("rferl".to_string(), 1, String::new()))
+            Some(("rferl".to_string(), 1, String::new(), "/curent".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/curent.m3u8", 8000),
-            Some(("rferl".to_string(), 1, String::new()))
+            Some(("rferl".to_string(), 1, String::new(), "/curent".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/curent/segment/segment-3.ts", 8000),
-            Some(("rferl".to_string(), 2, "segment-3.ts".to_string()))
+            Some((
+                "rferl".to_string(),
+                2,
+                "segment-3.ts".to_string(),
+                "/curent".to_string()
+            ))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/curent", 8000),
-            Some(("rferl".to_string(), 0, String::new()))
+            Some(("rferl".to_string(), 0, String::new(), "/curent".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/sport4/index.m3u8", 18000),
-            Some(("sport4".to_string(), 1, String::new()))
+            Some(("sport4".to_string(), 1, String::new(), "/sport4".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/666/index.m3u8", 18000),
-            Some(("ch666".to_string(), 1, String::new()))
+            Some(("ch666".to_string(), 1, String::new(), "/666".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/666", 18000),
-            Some(("ch666".to_string(), 0, String::new()))
+            Some(("ch666".to_string(), 0, String::new(), "/666".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/live/ch1", 8000),
-            Some(("plain".to_string(), 0, String::new()))
+            Some(("plain".to_string(), 0, String::new(), "/live/ch1".to_string()))
         );
         assert_eq!(
             match_http_output_routes(&routes, "/live/ch1/index.m3u8", 8000),
-            Some(("plain".to_string(), 1, String::new()))
+            Some(("plain".to_string(), 1, String::new(), "/live/ch1".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_http_play_returns_404_and_auth_filters_playlists() {
+        let mut cfg = default_cfg_obj(8000, "127.0.0.1");
+        cfg["settings"] = json!({
+            "http_play_playlist_name": "linia",
+            "http_play_stream": false,
+            "http_play_hls": false
+        });
+        cfg["auth"] = json!({ "enable": true });
+        cfg["users"] = json!({
+            "admin": { "type": 1, "enable": true, "password": "AdminPass1234" },
+            "sportuser": {
+                "type": 3,
+                "enable": true,
+                "token": "tok_sport",
+                "packages": ["Sports"]
+            }
+        });
+        cfg["make_stream"] = json!([
+            { "id": "ch1", "name": "Sport HD", "enable": true, "groups": { "Cat": "Sports" }, "input": ["http://127.0.0.1:9999/a"] },
+            { "id": "ch2", "name": "News HD", "enable": true, "groups": { "Cat": "News" }, "input": ["http://127.0.0.1:9999/b"] }
+        ]);
+        let state = AppState::new(PathBuf::from("/tmp/astrika-test-play.conf"), cfg);
+
+        let ctx_hls = MediaReqCtx {
+            remote_ip: "127.0.0.1",
+            x_real_ip: None,
+            x_fwd_for: None,
+            x_fwd_proto: None,
+            host_hdr: "127.0.0.1:8000",
+            query: "hls",
+            auth_hdr: None,
+            cookie_hdr: None,
+            ua_hdr: "VLC/3.0",
+            if_none_match: None,
+            head_only: false,
+        };
+        // Both HTTP Play flags disabled -> 404
+        assert_eq!(serve_m3u_playlist(&state, &ctx_hls).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(serve_xspf_playlist(&state, &ctx_hls).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(dispatch_media_tail(&state, &ctx_hls, "ch1/index.m3u8", None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(dispatch_media_tail(&state, &ctx_hls, "ch1", None).await.status(), StatusCode::NOT_FOUND);
+
+        // Enable HLS only -> ?hls without auth returns 401 Basic challenge; ?ts still 404
+        let mut cfg2 = state.config().raw.clone();
+        cfg2["settings"]["http_play_hls"] = json!(true);
+        state.apply_config(cfg2, false, false).await.unwrap();
+
+        let r401 = serve_m3u_playlist(&state, &ctx_hls).await;
+        assert_eq!(r401.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            r401.headers().get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
+            Some("Basic realm=\"Astra\"")
+        );
+
+        let ctx_ts = MediaReqCtx { query: "ts&token=tok_sport", ..ctx_hls };
+        assert_eq!(serve_m3u_playlist(&state, &ctx_ts).await.status(), StatusCode::NOT_FOUND);
+
+        // With valid ?token=tok_sport -> 200 with ONLY Sports channel & /play/ch1/index.m3u8?token=tok_sport
+        let ctx_tok = MediaReqCtx { query: "hls&token=tok_sport", ..ctx_hls };
+        let r200 = serve_m3u_playlist(&state, &ctx_tok).await;
+        assert_eq!(r200.status(), StatusCode::OK);
+        let body_bytes = r200.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(body_str.contains("/play/ch1/index.m3u8?token=tok_sport"));
+        assert!(!body_str.contains("/play/ch2"));
+
+        // Control API rejects removed DVB/SoftCAM/CAS commands & validates set-user
+        let admin_auth = format!("Basic {}", B64.encode("admin:AdminPass1234"));
+        let r_soft = handle_control_api(
+            &state, "127.0.0.1", Some(&admin_auth), None, "curl/8.0", false, None,
+            br#"{"cmd":"set-softcam","softcam":{"id":"sc1"}}"#
+        ).await;
+        assert_eq!(r_soft.status(), StatusCode::BAD_REQUEST);
+
+        let r_dvb = handle_control_api(
+            &state, "127.0.0.1", Some(&admin_auth), None, "curl/8.0", false, None,
+            br#"{"cmd":"set-adapter","adapter":{"id":"a0"}}"#
+        ).await;
+        assert_eq!(r_dvb.status(), StatusCode::BAD_REQUEST);
+
+        let r_empty_user = handle_control_api(
+            &state, "127.0.0.1", Some(&admin_auth), None, "curl/8.0", false, None,
+            br#"{"cmd":"set-user","id":"baduser","user":{"type":3,"enable":true}}"#
+        ).await;
+        assert_eq!(r_empty_user.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        state.shutdown_all();
     }
 
     #[test]

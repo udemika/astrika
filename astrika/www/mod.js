@@ -1,21 +1,21 @@
-/* AstraG Control Panel: Branding, Settings -> Users, Full Login & IPTV Extensions */
+/* Astrika Control Panel: Branding, Settings -> Users, Full Login & IPTV Extensions */
 ;(function () {
     'use strict'
     if (!window.$ || !window.app) return
 
-    // Rebrand Control Panel title to AstraG Control Panel
-    document.title = 'AstraG Control Panel'
+    // Rebrand Control Panel title to Astrika Control Panel
+    document.title = 'Astrika Control Panel'
     app.setTitle = function (value) {
-        var b = 'AstraG Control Panel'
+        var b = 'Astrika Control Panel'
         document.title = !!value ? value + ' - ' + b : b
     }
 
-    // Clean up version footer text ("Astra AstraG 2.0" -> "AstraG 2.0")
+    // Clean up version footer text ("Astra Astrika 2.1" -> "Astrika 2.1")
     var fixVersionBadge = function () {
         var badges = document.querySelectorAll('.version.monospace')
         for (var i = 0; i < badges.length; i++) {
             var txt = badges[i].textContent || ''
-            if (txt.indexOf('Astra AstraG') === 0) {
+            if (txt.indexOf('Astra Astrika') === 0 || txt.indexOf('Astra AstraG') === 0) {
                 badges[i].textContent = txt.replace(/^Astra\s+/, '')
             }
         }
@@ -174,12 +174,19 @@
             if (origLogin && value == origLogin) return true
             return appHost.config.users[value] == undefined
         })
-        var passPlaceholder = origLogin ? 'New password (leave empty to keep current)' : 'Password'
+        var passPlaceholder = origLogin
+            ? 'New password (leave empty to keep current)'
+            : 'Password (optional for User with Token)'
         var inputPass = form.input('Password', 'user.password', passPlaceholder).addAttr('type', 'password')
         if (origLogin) {
             modal.scope.set('user.firstrun')
         } else {
-            inputPass.setRequired()
+            inputPass.addValidator(function (value) {
+                if (value) return true
+                var utype = Number(modal.scope.get('user.type') || 3)
+                var utok = modal.scope.get('user.token')
+                return utype === 3 && !!utok
+            })
         }
         form.input('Comment', 'user.comment')
         var typeMap = []
@@ -192,69 +199,84 @@
         if (app.login != origLogin) {
             form.choice('Type', 'user.type', typeMap)
         }
-        var auth_enable = appHost.config.auth && !!appHost.config.auth.enable
-        if (auth_enable) {
-            form.input('Token', 'user.token')
-            form.input('IP', 'user.ip')
-            var d = form.scope.get('user.expire')
-            if (d) form.scope.set('$user-expire', value2date(d))
-            form.input('Expiration', '$user-expire', 'Format: YYYY-MM-DD')
-                .on('input', function () {
-                    var x = this.value || '0'
-                    x = x.split('-')
-                    if (x.length != 3) {
-                        x = undefined
-                    } else {
-                        x = new Date(Number(x[0]), Number(x[1]) - 1, Number(x[2]))
-                        x = x.getTime() / 1e3
-                    }
-                    form.scope.set('user.expire', x)
-                })
-                .addButton(
-                    $.element('select')
-                        .addClass('button icon icon-more')
-                        .on('change', function () {
-                            var x = form.scope.get('user.expire')
-                            x = !!x ? new Date(x * 1e3) : new Date()
-                            x = addDays(x, this.value)
-                            x = x.getTime() / 1e3
-                            form.scope.set('user.expire', x)
-                            form.scope.set('$user-expire', value2date(x))
-                            this.value = ''
-                        })
-                        .addChild($.element('option'))
-                        .addChild($.element('option').setValue('1d').setText('+1 Day'))
-                        .addChild($.element('option').setValue('1w').setText('+1 Week'))
-                        .addChild($.element('option').setValue('1m').setText('+1 Month'))
-                        .addChild($.element('option').setValue('1y').setText('+1 Year')),
-                )
-            form.input('Limit connections', 'user.conlimit', 'Default: 0 - unlimited')
-            var categoriesMap = [{ value: '' }]
-            $.forEach(app.hosts[location.host].config.categories, function (x) {
-                categoriesMap.push({ value: x.name })
-            })
-            categoriesMap.sort(function (a, b) {
-                return a.value.localeCompare(b.value)
-            })
-            var packages = form.scope.get('user.packages')
-            form.header('Packages', 'New Package', function () {
-                if (!packages) {
-                    packages = []
-                    form.scope.set('user.packages', packages)
-                }
-                packages.push('')
-                form.scope.reset()
-            })
-            $.forEach(packages, function (v, k) {
-                form.choice('', 'user.packages.' + k, categoriesMap).on('change', function () {
-                    if (!this.value) {
-                        packages.splice(k, 1)
-                        if (!packages.length) form.scope.set('user.packages')
-                        form.scope.reset()
-                    }
-                })
-            })
+        var genToken = function () {
+            var bytes = new Uint8Array(12)
+            if (window.crypto && window.crypto.getRandomValues) {
+                window.crypto.getRandomValues(bytes)
+            } else {
+                for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+            }
+            var hex = ''
+            for (var j = 0; j < bytes.length; j++) hex += ('0' + bytes[j].toString(16)).slice(-2)
+            return hex
         }
+        form.input('Token', 'user.token', 'Access token (?token=TOKEN)').addButton(
+            $.element
+                .button('Generate')
+                .on('click', function (ev) {
+                    ev.preventDefault()
+                    form.scope.set('user.token', genToken())
+                }),
+        )
+        form.input('IP', 'user.ip', 'Allowed IP or CIDR (optional)')
+        var d = form.scope.get('user.expire')
+        if (d) form.scope.set('$user-expire', value2date(d))
+        form.input('Expiration', '$user-expire', 'Format: YYYY-MM-DD')
+            .on('input', function () {
+                var x = this.value || '0'
+                x = x.split('-')
+                if (x.length != 3) {
+                    x = undefined
+                } else {
+                    x = new Date(Number(x[0]), Number(x[1]) - 1, Number(x[2]))
+                    x = x.getTime() / 1e3
+                }
+                form.scope.set('user.expire', x)
+            })
+            .addButton(
+                $.element('select')
+                    .addClass('button icon icon-more')
+                    .on('change', function () {
+                        var x = form.scope.get('user.expire')
+                        x = !!x ? new Date(x * 1e3) : new Date()
+                        x = addDays(x, this.value)
+                        x = x.getTime() / 1e3
+                        form.scope.set('user.expire', x)
+                        form.scope.set('$user-expire', value2date(x))
+                        this.value = ''
+                    })
+                    .addChild($.element('option'))
+                    .addChild($.element('option').setValue('1d').setText('+1 Day'))
+                    .addChild($.element('option').setValue('1w').setText('+1 Week'))
+                    .addChild($.element('option').setValue('1m').setText('+1 Month'))
+                    .addChild($.element('option').setValue('1y').setText('+1 Year')),
+            )
+        form.input('Limit connections', 'user.conlimit', 'Default: 0 - unlimited')
+        var categoriesMap = [{ value: '' }]
+        $.forEach(app.hosts[location.host].config.categories, function (x) {
+            categoriesMap.push({ value: x.name })
+        })
+        categoriesMap.sort(function (a, b) {
+            return a.value.localeCompare(b.value)
+        })
+        var packages = form.scope.get('user.packages')
+        form.header('Packages', 'New Package', function () {
+            if (!packages) {
+                packages = []
+                form.scope.set('user.packages', packages)
+            }
+            packages.push('')
+            form.scope.reset()
+        })
+        $.forEach(packages, function (v, k) {
+            form.choice('', 'user.packages.' + k, categoriesMap).on('change', function () {
+                if (!this.value) {
+                    packages.splice(k, 1)
+                    if (!packages.length) form.scope.set('user.packages')
+                    form.scope.reset()
+                }
+            })
+        })
         $.forEach(SettingsUsersModule.modules, function (module) {
             form.hr()
             module.renderSettings.call(modal, form)
@@ -361,10 +383,10 @@
         var origLogin = login || ''
         if (login == undefined) {
             modalData.login = ''
-            modalData.user = { enable: true, type: 1 }
+            modalData.user = { enable: true, type: 3 }
         } else {
             modalData.login = login
-            modalData.user = $.clone(app.hosts[location.host].config.users[login]) || { enable: true, type: 1 }
+            modalData.user = $.clone(app.hosts[location.host].config.users[login]) || { enable: true, type: 3 }
             delete modalData.user.password
         }
         var modal = $.modal()

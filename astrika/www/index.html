@@ -3824,18 +3824,9 @@ $(function () {
         order: 0,
         search: true,
         node: $.element(),
-        dvbDevList: {},
-        adapters: {},
         streams: {},
         view: {},
         menu: [
-            {
-                label: 'New Adapter',
-                hide: app.observer == true,
-                click: function () {
-                    app.selectHost(AdaptersModule.modal, '-')
-                },
-            },
             {
                 label: 'New Stream',
                 hide: app.observer == true,
@@ -3855,80 +3846,6 @@ $(function () {
     }
 
     MainModule.run = function () {
-        app.on('set-adapter', function (event) {
-            var host = event.host,
-                data = event.data,
-                appHost = app.hosts[host]
-            if (data.gid) appHost.config.gid = data.gid
-            var al = appHost.config.dvb_tune
-            if (data.adapter.remove) {
-                var idx = !al ? -1 : al.indexOfID(data.adapter.id)
-                if (!data.adapter.up && idx != -1 && al[idx]) {
-                    $.msg({
-                        title: 'Adapter "{0}" removed'.format(al[idx].name),
-                    })
-                }
-                if (MainModule.adapters[host + '/' + data.adapter.id]) {
-                    MainModule.adapters[host + '/' + data.adapter.id].remove()
-                }
-                if (idx != -1) {
-                    al.splice(idx, 1)
-                    if (!al.length) delete appHost.config.dvb_tune
-                }
-            } else {
-                var prevAdapterId = data.id || data.adapter.id
-                if (prevAdapterId && MainModule.adapters[host + '/' + prevAdapterId]) {
-                    MainModule.adapters[host + '/' + prevAdapterId].remove()
-                }
-                if (MainModule.adapters[host + '/' + data.adapter.id]) {
-                    MainModule.adapters[host + '/' + data.adapter.id].remove()
-                }
-                if (al) {
-                    var oldAIdx = prevAdapterId ? al.indexOfID(prevAdapterId) : -1
-                    if (oldAIdx != -1) al.splice(oldAIdx, 1)
-                    var curAIdx = al.indexOfID(data.adapter.id)
-                    if (curAIdx != -1) al.splice(curAIdx, 1)
-                } else {
-                    appHost.config.dvb_tune = al = []
-                }
-                al.push(data.adapter)
-                renderAdapter(host, data.adapter)
-                $.msg({
-                    title: 'Adapter "{0}" saved'.format(data.adapter.name),
-                })
-            }
-        })
-        app.on('adapter_event', function (event) {
-            var data = event.data,
-                node = MainModule.adapters[event.host + '/' + data.dvb_id]
-            if (!node) return
-            if (data.satip || data.virtual) {
-                data.connect = data.on_air
-            } else {
-                if (data.signal > 100) data.signal = Math.floor((data.signal * 99) / 65535)
-                if (data.snr > 100) data.snr = Math.floor((data.snr * 99) / 65535)
-                data.ber_value = data.ber > 99 ? '99+' : data.ber
-                data.unc_value = data.unc > 99 ? '99+' : data.unc
-            }
-            node.setStatus(data)
-        })
-        app.on('adapter_status_update', function (event) {
-            var host = event.host,
-                appHost = app.hosts[host],
-                dl = appHost.sysinfo.dvb_list,
-                data = event.data
-
-            if (dl) {
-                for (var i = 0; i < dl.length; i++) {
-                    var d = dl[i]
-                    if (d.adapter == data.adapter) {
-                        d.busy = data.busy
-                        break
-                    }
-                }
-            }
-            MainModule.dvbDevList[host] = initDvbDevList(host)
-        })
         app.on('set-stream', function (event) {
             var host = event.host,
                 appHost = app.hosts[host],
@@ -4076,38 +3993,14 @@ $(function () {
             MainModule.view = appHost.config.users[app.login].interface || {}
         }
 
-        $.forEach(MainModule.adapters, function (node) {
-            node.remove()
-        })
         $.forEach(MainModule.streams, function (node) {
             node.remove()
         })
         $.forEach(app.hosts, function (appHost, host) {
-            $.forEach(appHost.config.dvb_tune, function (c) {
-                renderAdapter(host, c)
-            })
             $.forEach(appHost.config.make_stream, function (c) {
                 renderStream(host, c)
             })
         })
-    }
-
-    MainModule.dvbLevel = function (t) {
-        var x = $.element('div').addClass('dvb-status row monospace')
-        var x1 = $.element('div').addClass('text').setText(t)
-        var x2 = $.element('div').addClass('progress signal-level col-expand')
-        var b = $.element('div').addClass('progress-level')
-        var o = $.element('div').addClass('progress-overlay')
-        x2.addChild(b, o)
-        var x3 = $.element('div').addClass('text')
-        x.addChild(x1, x2, x3)
-        x.setLevel = function (v) {
-            v = v + '%'
-            b.style.width = v
-            x3.setText((' ' + v).slice(-3))
-        }
-        x.setLevel(0)
-        return x
     }
 
     var cmpStack = function (a, b) {
@@ -4152,247 +4045,9 @@ $(function () {
                 return item.$type + 's'
             case '$host':
                 return app.hosts[item.$host].name
-            case '$dvb':
-                return item.$type == 'adapter'
-                    ? item.$config.name
-                    : $.forEach(item.$config.input, function (i) {
-                          i = i.match(/^dvb:\/\/([^#]*)/)
-                          if (i) {
-                              i = item.$host + '/' + i[1]
-                              i = MainModule.adapters[i]
-                              if (i) return i.$config.name
-                          }
-                      }) || ''
             default:
                 return (item.$config.groups || {})[MainModule.view.arrange] || ''
         }
-    }
-
-    var renderAdapter = function (host, config) {
-        var appHost = app.hosts[host]
-
-        var node = $.element('a')
-            .addClass('card card-adapter')
-            .addAttr('href', '#/adapter/' + host + '/' + encodeURIComponent(config.id))
-            .on('click', function (event) {
-                event.preventDefault()
-                AdaptersModule.modal(host, config.id)
-            })
-
-        const cardName = $.element('div').addClass('card-name').addAttr('title', config.name)
-
-        if (config.virtual) {
-            node.addClass('card-adapter-' + config.virtual)
-            switch (config.virtual) {
-                case 'ci': {
-                    cardName.addChild(
-                        icons
-                            .lock()
-                            .setStyle('width', '1em')
-                            .setStyle('height', '1em')
-                            .setStyle('min-width', '1em'),
-                    )
-                    break
-                }
-                case 'mpts': {
-                    cardName.addChild(
-                        icons
-                            .stack()
-                            .setStyle('width', '1em')
-                            .setStyle('height', '1em')
-                            .setStyle('min-width', '1em'),
-                    )
-                    break
-                }
-                case 'satip': {
-                    cardName.addChild(
-                        icons
-                            .cloudDownload()
-                            .setStyle('width', '1em')
-                            .setStyle('height', '1em')
-                            .setStyle('min-width', '1em'),
-                    )
-                    break
-                }
-            }
-        }
-
-        cardName.addChild($.element('span').setText(config.name))
-
-        node.$type = 'adapter'
-        node.$host = host
-        node.$config = config
-        node.$lock = 0
-        node.addClass('card-' + config.enable.toString() + '-' + node.$lock)
-        node.addChild(cardName)
-
-        var restartAdapter = function () {
-            appHost.request(
-                {
-                    cmd: 'restart-adapter',
-                    id: config.id,
-                },
-                function () {},
-                function () {
-                    $.err({
-                        title: 'Failed to restart adapter',
-                    })
-                },
-            )
-        }
-
-        var setAdapter = function (a) {
-            appHost.request(
-                {
-                    cmd: 'set-adapter',
-                    id: config.id,
-                    adapter: a,
-                },
-                function () {},
-                function () {
-                    $.err({
-                        title: 'Failed to save adapter',
-                    })
-                },
-            )
-        }
-
-        const menuItems = [
-            {
-                label: 'Restart',
-                click() {
-                    restartAdapter()
-                },
-            },
-            {
-                label: config.enable == false ? 'Enable' : 'Disable',
-                click() {
-                    let a = $.clone(config)
-                    a.enable = !a.enable
-                    setAdapter(a)
-                },
-            },
-            {
-                label: '---',
-            },
-            {
-                label: 'Remove',
-                style: 'text-alert',
-                click() {
-                    const text = 'Remove adapter "{0}" and all related streams?'.format(config.name)
-                    if (confirm(text)) {
-                        setAdapter({
-                            remove: true,
-                        })
-                    }
-                },
-            },
-        ]
-
-        node.addChild(
-            $.dropdown($.element('i').addClass('button icon icon-more small'), menuItems).addClass(
-                'card-action',
-            ),
-        )
-
-        if (config.virtual == 'ci' || config.virtual == 'mpts') {
-            var inode = $.element('span').addClass('text').setText('Inactive')
-            var iwrap = $.element('div')
-                .addClass('card-status')
-                .addAttr('title', 'CI ' + config.stream + '/' + config.adapter)
-                .addChild(inode)
-            node.addChild(iwrap)
-            node.setStatus = function (s) {
-                if (!config.enable) return
-                var c = 'text',
-                    t = '' + s.bitrate + 'Kbit/s'
-                if (s.on_air) {
-                    c += ' onair'
-                } else {
-                    c += ' error'
-                }
-                inode.setText(t)
-                if (inode.className != c) inode.className = c
-                var onair = s.on_air ? 2 : 0
-                if (node.$onair != onair) {
-                    node.removeClass('card-true-' + node.$onair)
-                    node.$onair = onair
-                    node.addClass('card-true-' + node.$onair)
-                }
-            }
-            node.setStatus({
-                connect: false,
-                bitrate: 0,
-            })
-        } else if (config.virtual == 'satip' || config.satip) {
-            var inode = $.element('span').addClass('text').setText('Inactive')
-            var iwrap = $.element('div')
-                .addClass('card-status')
-                .addAttr('title', 'SAT>IP ' + config.satip + '/' + config.adapter)
-                .addChild(inode)
-            node.addChild(iwrap)
-            node.setStatus = function (s) {
-                if (!config.enable) return
-                var c = 'text',
-                    t = '' + s.bitrate + 'Kbit/s'
-                if (s.connect) {
-                    c += ' onair'
-                } else {
-                    c += ' error'
-                }
-                inode.setText(t)
-                if (inode.className != c) inode.className = c
-                var onair = s.connect ? 2 : 0
-                if (node.$onair != onair) {
-                    node.removeClass('card-true-' + node.$onair)
-                    node.$onair = onair
-                    node.addClass('card-true-' + node.$onair)
-                }
-            }
-            node.setStatus({
-                connect: false,
-                bitrate: 0,
-            })
-        } else {
-            var sS = MainModule.dvbLevel('S').addClass('card-status')
-            var sQ = MainModule.dvbLevel('Q').addClass('card-status')
-            node.addChild(sS, sQ)
-            var eT = $.element('span').addClass('text')
-            node.addChild($.element('div').addClass('card-status monospace').addChild(eT))
-            node.setStatus = function (s) {
-                sS.setLevel(s.signal)
-                sQ.setLevel(s.snr)
-                eT.setText('ber:' + s.ber_value + ' unc:' + s.unc_value)
-                var l = s.status & 16 ? 2 : 0
-                if (l != node.$lock) {
-                    node.removeClass('card-true-' + node.$lock)
-                    node.$lock = l
-                    node.addClass('card-true-' + node.$lock)
-                }
-            }
-            node.setStatus({
-                lock: false,
-                signal: 0,
-                snr: 0,
-                ber_value: 0,
-                unc_value: 0,
-            })
-        }
-        node.$stack = renderStack(getItemGroup(node))
-        node.$stack.insertSorted(
-            node,
-            !MainModule.view.order || !cmpItems[MainModule.view.order]
-                ? cmpItems['default']
-                : cmpItems[MainModule.view.order],
-        )
-        node.remove = function () {
-            var stack = this.$stack
-            delete this.$stack
-            Element.prototype.remove.call(this)
-            delete MainModule.adapters[host + '/' + config.id]
-            if (!stack.childNodes.length) stack.remove()
-        }
-        MainModule.adapters[host + '/' + config.id] = node
     }
 
     var renderStream = function (host, config) {
@@ -4638,75 +4293,18 @@ $(function () {
         MainModule.streams[host + '/' + config.id] = node
     }
 
-    var initDvbDevList = function (hostId) {
-        var appHost = app.hosts[hostId],
-            gAvail = { group: 'Available', items: [] },
-            gTaken = { group: 'Taken', items: [] },
-            gError = { group: 'Error', items: [] },
-            dvbDevList = [
-                {
-                    value: '',
-                    label: '',
-                },
-                gAvail,
-                gTaken,
-                gError,
-            ],
-            dl = appHost.sysinfo.dvb_list
-        if (dl) {
-            dl.sort(function (a, b) {
-                if (a.error === b.error) {
-                    if (a.busy === b.busy) {
-                        if (a.adapter === b.adapter) {
-                            if (a.device === b.device) {
-                                return 0
-                            }
-                            return a.device < b.device ? -1 : 1
-                        }
-                        return a.adapter < b.adapter ? -1 : 1
-                    }
-                    return a.busy != true ? -1 : 1
-                }
-                return a.error == undefined ? -1 : 1
-            })
-        }
-        $.forEach(dl, function (a, i) {
-            a.value = String(i)
-            var d = a.adapter + '.' + a.device + ' : '
-            if (a.error) {
-                a.label = d + a.error
-                gError.items.push(a)
-            } else if (a.busy) {
-                a.label = d + a.frontend
-                gTaken.items.push(a)
-            } else {
-                a.label = d + a.frontend
-                gAvail.items.push(a)
-            }
-        })
-        return dvbDevList
-    }
-
     MainModule.addHost = function (host) {
         var appHost = app.hosts[host]
         if (!appHost.config) return
-        MainModule.dvbDevList[host] = initDvbDevList(host)
-        $.forEach(appHost.config.dvb_tune, function (c) {
-            renderAdapter(host, c)
-        })
         $.forEach(appHost.config.make_stream, function (c) {
             renderStream(host, c)
         })
     }
 
     MainModule.removeHost = function (host) {
-        $.forEach(MainModule.adapters, function (node, i) {
-            if (node.$host == host) node.remove()
-        })
         $.forEach(MainModule.streams, function (node, i) {
             if (node.$host == host) node.remove()
         })
-        delete MainModule.dvbDevList[host]
     }
 
     var renderCards = function () {
@@ -4807,26 +4405,6 @@ $(function () {
         return a
     }
 
-    var renderSoftcam = function (form, appHost) {
-        var softcamList = [
-            { value: '', label: 'None' },
-            { value: '', label: '---', disabled: true },
-        ]
-        var softcamSortedList = []
-        $.forEach(appHost.config.softcam, function (i) {
-            softcamSortedList.push({
-                value: i.id,
-                label: i.name,
-            })
-        })
-        softcamSortedList.sort(function (a, b) {
-            return a.label.localeCompare(b.label)
-        })
-        softcamList = softcamList.concat(softcamSortedList)
-        form.choice('SoftCAM', 'cam', softcamList)
-        form.input('BISS Key', 'biss').addValidator(validateBiss)
-    }
-
     StreamsModule.renderModal_input = function (hostId) {
         var modal = this,
             appHost = app.hosts[hostId],
@@ -4836,7 +4414,6 @@ $(function () {
         form.choice('Input Type', 'format', [
             { value: '', label: '' },
             { value: 'srt', label: 'SRT' },
-            { value: 'dvb', label: 'DVB' },
             { value: 'http', label: 'HTTP/HLS' },
             { value: 'https', label: 'HTTPS/HLS' },
             { value: 'udp', label: 'UDP' },
@@ -4852,23 +4429,7 @@ $(function () {
                 })
             })
         if (!!format) form.hr()
-        if (format == 'dvb') {
-            var aList = [{ value: '', label: '' }]
-            $.forEach(MainModule.adapters, function (a) {
-                if (a.$host == hostId) {
-                    aList.push({
-                        value: a.$config.id,
-                        label: a.$config.name,
-                    })
-                }
-            })
-            form.choice('Adapter', 'addr', aList).setRequired()
-            form.checkbox('DVB-CI CAM', 'cam')
-            form.number('T2-MI', 't2mi')
-            form.number('PNR', 'pnr', 'Program Number').addValidator(validatePnr)
-            form.number('DD-CI CAM', 'ddci')
-            renderSoftcam(form, appHost)
-        } else if (format == 'http' || format == 'https') {
+        if (format == 'http' || format == 'https') {
             var a = modal.scope.serialize()
             modal.scope.set('$addr', makeUrl(a).split('#')[0])
             form.input('HTTP Address', '$addr', 'http://...')
@@ -4891,8 +4452,6 @@ $(function () {
             }
             form.hr()
             form.number('PNR', 'pnr', 'Program Number').addValidator(validatePnr)
-            form.number('DD-CI CAM', 'ddci')
-            renderSoftcam(form, appHost)
             form.checkbox('Advanced Options', '$advanced').on('change', function () {
                 modal.scope.reset()
             })
@@ -4911,8 +4470,6 @@ $(function () {
             }
             form.hr()
             form.number('PNR', 'pnr', 'Program Number').addValidator(validatePnr)
-            form.number('DD-CI CAM', 'ddci')
-            renderSoftcam(form, appHost)
             form.checkbox('Advanced Options', '$advanced').on('change', function () {
                 modal.scope.reset()
             })
@@ -5005,7 +4562,6 @@ $(function () {
             { value: 'http', label: 'HTTP/HLS' },
             { value: 'udp', label: 'UDP' },
             { value: 'rtp', label: 'RTP' },
-            { value: 'resi', label: 'RESI Modulator' },
             { value: 'np', label: 'NetworkPush' },
             { value: 'file', label: 'MPEG-TS Files' },
         ])
@@ -5039,32 +4595,6 @@ $(function () {
             form.number('Port', 'port', 'Destination Port. Default: 1234').addValidator(
                 validatePort,
             )
-        } else if (format == 'resi') {
-            form.number('Adapter', 'adapter').setRequired()
-            form.number('Device', 'device').setRequired()
-            form.number('Frequency', 'frequency', '114..858 MHz')
-                .setRequired()
-                .addValidator(function (value) {
-                    value = Number(value)
-                    return !isNaN(value) && value > 113 && value < 858 && (value - 114) % 8 == 0
-                })
-            form.choice('Modulation', 'modulation', [
-                { value: '', label: 'Default: 64-QAM' },
-                { value: 'QAM16', label: '16-QAM' },
-                { value: 'QAM32', label: '32-QAM' },
-                { value: 'QAM128', label: '128-QAM' },
-                { value: 'QAM256', label: '256-QAM' },
-            ])
-            form.number('Symbol Rate', 'symbolrate', '1000...7100').addValidator(function (value) {
-                if (value == undefined || value == '') return true
-                value = Number(value)
-                return !isNaN(value) && value >= 1e3 && value <= 7100
-            })
-            form.number('Attenuator', 'attenuator', '0...31').addValidator(function (value) {
-                if (value == undefined || value == '') return true
-                value = Number(value)
-                return !isNaN(value) && value >= 0 && value <= 31
-            })
         } else if (format == 'np') {
             var a = modal.scope.serialize()
             modal.scope.set('$addr', makeUrl(a).split('#')[0])
@@ -6020,895 +5550,6 @@ $(function () {
     app.modules.push(StreamsModule)
 })()
 
-/* adapter.js */
-
-;(function () {
-    'use strict'
-
-    window.AdaptersModule = {}
-
-    AdaptersModule.renderScan = function (host) {
-        var modal = this,
-            appHost = app.hosts[host],
-            form = new Form(modal.scope, modal)
-        var i = function (t) {
-            return $.element('span').addAttr('title', t)
-        }
-        if (modal.scope.get('satip') || modal.scope.get('virtual')) {
-            var sI = $.element('div').addClass('satip-status').addChild(i('CONNECT'), i('BITRATE'))
-            var xl = sI.childNodes
-            sI.setStatus = function (s) {
-                xl[0].className = s.connect ? 'ok' : 'er'
-                xl[1].setText(s.bitrate + ' Kbit/s')
-            }
-            form.submit().addChild(sI)
-            modal.setStatus = function (s) {
-                sI.setStatus(s)
-                modal.status = s
-            }
-            modal.setStatus(
-                modal.status || {
-                    connect: false,
-                    bitrate: 0,
-                },
-            )
-        } else {
-            var sI = $.element('div')
-                .addClass('info-status')
-                .addChild(
-                    i('SIGNAL'),
-                    i('CARRIER'),
-                    i('FEC'),
-                    i('SYNC'),
-                    i('LOCK'),
-                    i('BER'),
-                    i('UNC'),
-                    i('S'),
-                    i('C/N'),
-                    i('BITRATE'),
-                )
-            var xl = sI.childNodes
-            sI.setStatus = function (s) {
-                xl[0].className = s.status & 1 ? 'ok' : 'er'
-                xl[1].className = s.status & 2 ? 'ok' : 'er'
-                xl[2].className = s.status & 4 ? 'ok' : 'er'
-                xl[3].className = s.status & 8 ? 'ok' : 'er'
-                xl[4].className = s.status & 16 ? 'ok' : 'er'
-                xl[5].setText('BER:' + s.ber_value)
-                xl[6].setText('UNC:' + s.unc_value)
-                xl[7].setText('S:' + Number(s.signal_db / 100).format(2) + 'dBm')
-                xl[8].setText('C/N:' + Number(s.snr_db / 100).format(2) + 'dB')
-                xl[9].setText(s.bitrate + ' Kbit/s')
-            }
-            var sS = MainModule.dvbLevel('S')
-            var sQ = MainModule.dvbLevel('Q')
-            form.submit().addChild(sI, sS, sQ)
-            modal.setStatus = function (s) {
-                sS.setLevel(s.signal)
-                sQ.setLevel(s.snr)
-                sI.setStatus(s)
-                modal.status = s
-            }
-            modal.setStatus(
-                modal.status || {
-                    l: false,
-                    signal: 0,
-                    signal_db: 0,
-                    snr: 0,
-                    snr_db: 0,
-                    ber_value: 0,
-                    unc_value: 0,
-                    bitrate: 0,
-                },
-            )
-        }
-        form.hr()
-        var renderNit = function (v) {
-            form.input('Provider').addAttr('readonly').setValue(v.name)
-            var s = v.system || {}
-            switch (s.type_id) {
-                case 67:
-                    form.input('Position').addAttr('readonly').setValue(s.orbital_position)
-                    form.input('Frequency').addAttr('readonly').setValue(s.frequency)
-                    form.input('Polarization').addAttr('readonly').setValue(s.polarization)
-                    form.input('Symbolrate').addAttr('readonly').setValue(s.symbolrate)
-                    form.input('Modulation').addAttr('readonly').setValue(s.modulation)
-                    form.input('FEC').addAttr('readonly').setValue(s.fec)
-                    break
-                case 68:
-                    form.input('Frequency').addAttr('readonly').setValue(s.frequency)
-                    form.input('Symbolrate').addAttr('readonly').setValue(s.symbolrate)
-                    form.input('Modulation').addAttr('readonly').setValue(s.modulation)
-                    form.input('FEC').addAttr('readonly').setValue(s.fec)
-                    break
-                case 90:
-                    form.input('Frequency').addAttr('readonly').setValue(s.frequency)
-                    form.input('Bandwidth').addAttr('readonly').setValue(s.bandwidth)
-                    form.input('Guard Interval').addAttr('readonly').setValue(s.guard_interval)
-                    form.input('Transmit Mode').addAttr('readonly').setValue(s.transmitmode)
-                    form.input('Hierarchy').addAttr('readonly').setValue(s.hierarchy)
-                    form.input('Modulation').addAttr('readonly').setValue(s.modulation)
-                    break
-            }
-            form.hr()
-        }
-        var renderItem = function (v, i) {
-            if (v.pnr == 0) {
-                renderNit(v)
-            } else {
-                var text = 'PNR:' + v.pnr + '&nbsp;<strong>' + v.name + '</strong>'
-                if (v.cas && v.cas.length) text += '<br/>CAS:' + v.cas.join(',&nbsp;')
-                var s = !!v.streams && v.streams.length
-                if (s) text += '<br/>' + v.streams.join('<br/>')
-                form.checkbox(text, 'streams.' + i + '.select')
-            }
-        }
-        var streams = modal.scope.get('streams')
-        if (!streams || !streams.length) {
-            form.loading()
-        } else {
-            $.forEach(streams, renderItem)
-            form.hr()
-            form.checkbox('Set DVB-CI CAM for selected channels', 'cam')
-            var softcamList = [
-                { value: '', label: 'None' },
-                { value: '', label: '---', disabled: true },
-            ]
-            var softcamSortedList = []
-            $.forEach(appHost.config.softcam, function (i) {
-                softcamSortedList.push({
-                    value: i.id,
-                    label: i.name,
-                })
-            })
-            softcamSortedList.sort(function (a, b) {
-                return a.label.localeCompare(b.label)
-            })
-            softcamList = softcamList.concat(softcamSortedList)
-            form.choice('Set SoftCAM for selected channels', 'cam', softcamList)
-        }
-        form.hr()
-        var btnApply = $.element
-            .button('Apply')
-            .addClass('submit')
-            .on('click', function () {
-                modal.submit()
-            })
-        var btnCancel = $.element.button('Cancel').on('click', function () {
-            modal.remove()
-        })
-        modal.addChild($.element('div').addClass('text-center').addChild(btnApply, btnCancel))
-    }
-
-    AdaptersModule.startScan = function (host, fn) {
-        var self = this,
-            scan,
-            modal,
-            config = self.scope.serialize()
-        config.format = 'dvb'
-        if (config.id == undefined) config.id = '-'
-        var onScan = function (scanData) {
-            modal.scope.set('streams', $.clone(scanData))
-            modal.scope.reset()
-        }
-        var onEvent = function (event) {
-            var data = event.data
-            if (event.host != host || data.dvb_id != config.id) return
-            var status
-            if (data.satip) {
-                status = {
-                    bitrate: data.bitrate,
-                    connect: data.status == 8,
-                }
-            } else {
-                if (data.signal > 100) data.signal = Math.floor((data.signal * 99) / 65535)
-                if (data.snr > 100) data.snr = Math.floor((data.snr * 99) / 65535)
-                if (data.signal_db == undefined) data.signal_db = 0
-                if (data.snr_db == undefined) data.snr_db = 0
-                status = {
-                    bitrate: data.bitrate,
-                    status: data.status,
-                    signal: data.signal,
-                    signal_db: data.signal_db,
-                    snr: data.snr,
-                    snr_db: data.snr_db,
-                    ber_value: data.ber > 99 ? '99+' : data.ber,
-                    unc_value: data.unc > 99 ? '99+' : data.unc,
-                }
-            }
-            modal.setStatus(status)
-        }
-        var onModalRemove = function () {
-            app.off('adapter_event', onEvent)
-            scan.destroy()
-            modal.scope.destroy()
-        }
-
-        modal = $.modal()
-            .addClass('dvb-scan')
-            .bindScope(
-                AdaptersModule.renderScan,
-                {
-                    satip: config.satip,
-                    virtual: config.virtual,
-                },
-                host,
-            )
-            .on('remove', function () {
-                onModalRemove()
-            })
-            .on('submit', function () {
-                var streams = [],
-                    cam = modal.scope.get('cam')
-                $.forEach(modal.scope.get('streams'), function (s) {
-                    if (s.select) {
-                        streams.push({
-                            name: s.name,
-                            pnr: s.pnr,
-                        })
-                    }
-                })
-                onModalRemove()
-                if (streams.length) fn(streams, cam)
-            })
-
-        app.on('adapter_event', onEvent)
-        scan = new Scan(host, config, onScan)
-    }
-
-    AdaptersModule.renderPlsCals = function () {
-        var modal = this,
-            form = new Form(modal.scope, modal)
-        form.choice('PLS Mode', 'mode', [
-            { label: 'Root', value: 0 },
-            { label: 'Gold', value: 1 },
-        ]).setRequired()
-        form.number('PLS Code (0 - 262143)', 'code')
-            .setRequired()
-            .addValidator(function (value) {
-                value = Number(value)
-                return !isNaN(value) && value >= 0 && value <= 262143
-            })
-        form.number('Stream (0 - 255)', 'id')
-            .setRequired()
-            .addValidator(function (value) {
-                value = Number(value)
-                return !isNaN(value) && value >= 0 && value <= 255
-            })
-        form.hr()
-        var btnOk = $.element
-            .button('Ok')
-            .addClass('submit')
-            .on('click', function () {
-                if (modal.scope.validate()) modal.submit()
-            })
-        var btnCancel = $.element.button('Cancel').on('click', function () {
-            modal.remove()
-        })
-        form.submit().addChild(btnOk, btnCancel)
-    }
-
-    function render(hostId, adapterId) {
-        var x,
-            self = this,
-            appHost = app.hosts[hostId],
-            tabId = self.scope.get('$tab') || '',
-            dvbList = MainModule.dvbDevList[hostId],
-            form = new Form(self.scope, self),
-            adapterType = self.scope.get('type'),
-            adapterTypeMap = {
-                S: 'S',
-                S2: 'S',
-                T: 'T',
-                T2: 'T',
-                C: 'C',
-                'C/A': 'C',
-                'C/B': 'C',
-                'C/C': 'C',
-                ATSC: 'ATSC',
-                ISDBT: 'ISDBT',
-            },
-            adapterTypeBase = adapterTypeMap[adapterType],
-            isSatIp = self.scope.get('satip') != undefined,
-            virtual = self.scope.get('virtual')
-
-        switch (adapterTypeBase) {
-            case 'S':
-                form.tab('$tab', [
-                    { label: 'General', id: '' },
-                    { label: 'LNB', id: 'lnb' },
-                    { label: 'Advanced', id: 'advanced' },
-                ])
-                break
-            case 'T':
-            case 'C':
-            case 'ATSC':
-            case 'ISDBT':
-                form.tab('$tab', [
-                    { label: 'General', id: '' },
-                    { label: 'Advanced', id: 'advanced' },
-                ])
-                break
-            default:
-                form.tab('$tab', [{ label: 'General', id: '' }])
-                break
-        }
-        if (tabId == '') {
-            form.checkbox('Enable', 'enable').addAttr('data-false', 'false')
-            form.input('Name', 'name', 'Adapter Name').setRequired()
-            x = form
-                .input('ID', 'id')
-                .addValidator(validateId)
-                .addValidator(
-                    (v) => v == adapterId || !MainModule.adapters.hasOwnProperty(hostId + '/' + v),
-                )
-
-            form.choice('Virtual', 'virtual', [
-                { value: '' },
-                { label: 'CI', value: 'ci' },
-                { label: 'MPTS', value: 'mpts' },
-                { label: 'SAT>IP', value: 'satip' },
-            ]).on('change', function () {
-                self.scope.reset({
-                    virtual: self.scope.get('virtual'),
-                    enable: self.scope.get('enable'),
-                    id: self.scope.get('id'),
-                    name: self.scope.get('name'),
-                })
-            })
-
-            if (!virtual) {
-                self.scope.set('$satip', isSatIp)
-                form.checkbox('SAT>IP', '$satip').on('change', function () {
-                    if (this.checked) {
-                        self.scope.set('adapter')
-                        self.scope.set('device')
-                        self.scope.set('mac')
-                        self.scope.set('satip', '')
-                    } else {
-                        self.scope.set('satip')
-                        self.scope.set('satip_pids')
-                    }
-                    self.scope.reset()
-                })
-            }
-
-            if (virtual == 'ci') {
-                form.input('Adapter', 'adapter', 'Adapter Number').setRequired(true)
-                form.input('Stream ID', 'stream').setRequired(true)
-                form.input('CI Device', 'device', 'CI Device number. Default: 0')
-                form.input('CI Bitrate', 'ci_bitrate', 'TBS CI bitrate in MBit/s. Default: 70')
-                form.input(
-                    'CA Delay',
-                    'ca_pmt_delay',
-                    'Delay before initialize CA module. Default: 20 sec',
-                )
-            } else if (virtual == 'mpts') {
-                form.input('Address', 'address', 'MPTS Stream Address').setRequired(true)
-            } else if (isSatIp || virtual == 'satip') {
-                form.input('SAT>IP Server', 'satip', 'http://host:port or rtsp://host:port')
-                    .setRequired(true)
-                    .addValidator(validateUrl)
-                form.input('Adapter', 'adapter', 'Adapter Number').setRequired(true)
-            } else {
-                if (self.scope.get('$adapter') == undefined) {
-                    var a = Number(self.scope.get('adapter'))
-                    var d = Number(self.scope.get('device') || 0)
-                    var m = self.scope.get('mac')
-                    if (!isNaN(a) && !isNaN(d)) {
-                        self.scope.set(
-                            '$adapter',
-                            $.forEach(appHost.sysinfo.dvb_list, function (v, k) {
-                                if (v.adapter == a && v.device == d) return k
-                            }),
-                        )
-                    } else if (m) {
-                        self.scope.set(
-                            '$adapter',
-                            $.forEach(appHost.sysinfo.dvb_list, function (v, k) {
-                                if (v.mac == m) return k
-                            }),
-                        )
-                    }
-                }
-                form.choice('Adapter', '$adapter', dvbList).setRequired()
-            }
-
-            if (!virtual || virtual == 'satip') {
-                form.choice('Type', 'type', [
-                    { value: '' },
-                    {
-                        group: 'Satellite',
-                        items: [
-                            { label: 'DVB-S', value: 'S' },
-                            { label: 'DVB-S2', value: 'S2' },
-                        ],
-                    },
-                    {
-                        group: 'Terrestrial',
-                        items: [
-                            { label: 'DVB-T', value: 'T' },
-                            { label: 'DVB-T2', value: 'T2' },
-                            { label: 'ATSC', value: 'ATSC' },
-                            { label: 'ISDB-T', value: 'ISDBT' },
-                        ],
-                    },
-                    {
-                        group: 'Cable',
-                        items: [
-                            { label: 'DVB-C', value: 'C' },
-                            { label: 'DVB-C (Annex A)', value: 'C/A' },
-                            { label: 'DVB-C (Annex B)', value: 'C/B' },
-                            { label: 'DVB-C (Annex C)', value: 'C/C' },
-                        ],
-                    },
-                ])
-                    .setRequired()
-                    .on('change', function () {
-                        if (adapterTypeMap[this.value] != adapterTypeBase) {
-                            self.scope.reset({
-                                $tab: tabId,
-                                satip: self.scope.get('satip'),
-                                virtual: self.scope.get('virtual'),
-                                enable: self.scope.get('enable'),
-                                id: self.scope.get('id'),
-                                type: this.value,
-                                name: self.scope.get('name'),
-                                $adapter: self.scope.get('$adapter'),
-                            })
-                        } else {
-                            self.scope.reset()
-                        }
-                    })
-            }
-        }
-        if (adapterType && tabId == 'advanced') {
-            form.checkbox('Enable monitoring', 'no_event')
-                .addAttr('data-true', 'undefined')
-                .addAttr('data-false', 'true')
-            form.choice('Modulation', 'modulation', [
-                { value: '', label: 'Default: Auto' },
-                { value: 'QPSK' },
-                { value: 'QAM16', label: '16-QAM' },
-                { value: 'QAM32', label: '32-QAM' },
-                { value: 'QAM64', label: '64-QAM' },
-                { value: 'QAM128', label: '128-QAM' },
-                { value: 'QAM256', label: '256-QAM' },
-                { value: 'VSB8' },
-                { value: 'VSB16' },
-                { value: 'PSK8', label: '8PSK' },
-                { value: 'APSK16' },
-                { value: 'APSK32' },
-                { value: 'DQPSK' },
-                { value: 'APSK64' },
-                { value: 'APSK128' },
-                { value: 'APSK256' },
-            ])
-        }
-        if (adapterTypeBase == 'S') {
-            if (tabId == '') {
-                form.header('Transponder')
-                form.number('Frequency', 'frequency', '950..40000 MHz')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return !isNaN(value) && value >= 950 && value < 40000
-                    })
-                form.choice('Polarization', 'polarization', dvbPolarization).setRequired()
-                form.number('Symbolrate', 'symbolrate', '1000..50000 Kbaud')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return !isNaN(value) && value > 1e3 && value < 5e4
-                    })
-            }
-            if (tabId == 'advanced') {
-                form.choice('FEC', 'fec', dvbFec)
-                if (adapterType == 'S2') {
-                    form.choice('Roll-off', 'rolloff', [
-                        { value: '', label: 'Default: 35' },
-                        { value: '25' },
-                        { value: '20' },
-                        { value: 'AUTO' },
-                    ])
-                }
-                form.number('Stream ID', 'stream_id', 'Multistream filtering').addButton(
-                    $.element
-                        .button()
-                        .addClass('icon icon-settings')
-                        .on('click', function () {
-                            var x = self.scope.get('stream_id') || 0
-                            $.modal()
-                                .bindScope(AdaptersModule.renderPlsCals, {
-                                    mode: x >> 26,
-                                    code: (x >> 8) & 262143,
-                                    id: x & 255,
-                                })
-                                .on('submit', function () {
-                                    var data = this.scope.serialize()
-                                    var streamId =
-                                        (Number(data.mode) << 26) +
-                                        (Number(data.code) << 8) +
-                                        Number(data.id)
-                                    self.scope.set('stream_id', streamId > 0 ? streamId : undefined)
-                                })
-                        }),
-                )
-            }
-            if (tabId == 'lnb') {
-                form.number('LOF1', 'lof1', 'Low sub-band')
-                form.number('LOF2', 'lof2', 'High sub-band')
-                form.number('SLOF', 'slof', 'Sub-band range')
-                var lnbMode = ''
-                if (self.scope.get('lnb_sharing')) {
-                    lnbMode = 'lnb_sharing'
-                } else if (self.scope.get('diseqc') != undefined) {
-                    switch (self.scope.get('diseqc_mode')) {
-                        case '1.1':
-                            lnbMode = 'diseqc_11'
-                            break
-                        case 'toneburst':
-                            lnbMode = 'toneburst'
-                            break
-                        case 'cmd':
-                            lnbMode = 'diseqc_cmd'
-                            break
-                        default:
-                            lnbMode = 'diseqc_10'
-                            break
-                    }
-                } else if (self.scope.get('uni_scr') != undefined) {
-                    switch (self.scope.get('uni_mode')) {
-                        case '2':
-                            lnbMode = 'unicable_20'
-                            break
-                        default:
-                            lnbMode = 'unicable_10'
-                            break
-                    }
-                    if (self.scope.get('uni_pos') == 'A') self.scope.set('uni_pos')
-                }
-                self.scope.set('$lnb_mode', lnbMode)
-                form.checkbox('Force Tone', 'tone')
-                form.choice('LNB Mode', '$lnb_mode', [
-                    { value: '', label: 'Auto (Default)' },
-                    { value: 'lnb_sharing', label: 'LNB Sharing' },
-                    { value: 'diseqc_10', label: 'DiSEqC 1.0' },
-                    { value: 'diseqc_11', label: 'DiSEqC 1.1' },
-                    { value: 'diseqc_cmd', label: 'DiSEqC Command' },
-                    { value: 'toneburst', label: 'Tone Burst' },
-                    { value: 'unicable_10', label: 'Unicable I (EN50494)' },
-                    { value: 'unicable_20', label: 'Unicable II (EN50607)' },
-                ]).on('change', function () {
-                    self.scope.set('uni_scr')
-                    self.scope.set('uni_pos')
-                    self.scope.set('uni_frequency')
-                    self.scope.set('diseqc_mode')
-                    self.scope.set('diseqc')
-                    self.scope.set('lnb_sharing')
-                    if (this.value == 'lnb_sharing') {
-                        self.scope.set('lnb_sharing', true)
-                    } else if (this.value == 'toneburst') {
-                        self.scope.set('diseqc_mode', 'toneburst')
-                        self.scope.set('diseqc', '')
-                    } else if (this.value == 'diseqc_10') {
-                        self.scope.set('diseqc', '')
-                    } else if (this.value == 'diseqc_11') {
-                        self.scope.set('diseqc_mode', '1.1')
-                        self.scope.set('diseqc', '')
-                    } else if (this.value == 'diseqc_cmd') {
-                        self.scope.set('diseqc_mode', 'cmd')
-                        self.scope.set('diseqc', '')
-                    } else if (this.value == 'unicable_10') {
-                        self.scope.set('uni_mode')
-                        self.scope.set('uni_scr', '')
-                    } else if (this.value == 'unicable_20') {
-                        self.scope.set('uni_mode', '2')
-                        self.scope.set('uni_scr', '')
-                    }
-                    self.scope.reset()
-                })
-                if (!lnbMode || lnbMode == 'lnb_sharing') {
-                } else if (lnbMode == 'diseqc_10') {
-                    var x = [{ value: '' }]
-                    for (var i = 1; i <= 4; i++) {
-                        x.push({ value: i })
-                    }
-                    form.choice('DiSEqC 1.0', 'diseqc', x).setRequired(true)
-                } else if (lnbMode == 'diseqc_11') {
-                    var x = [{ value: '' }]
-                    for (var i = 1; i <= 16; i++) {
-                        x.push({ value: i })
-                    }
-                    form.choice('DiSEqC 1.1', 'diseqc', x).setRequired(true)
-                } else if (lnbMode == 'diseqc_cmd') {
-                    form.input('DiSEqC Command', 'diseqc').setRequired(true)
-                } else if (lnbMode == 'toneburst') {
-                    form.choice('Tone Burst', 'diseqc', [
-                        { value: '' },
-                        { value: 'A' },
-                        { value: 'B' },
-                    ]).setRequired(true)
-                } else if (lnbMode == 'unicable_10') {
-                    var uniChId = []
-                    for (var i = 1; i <= 8; ++i) {
-                        uniChId.push({ value: i })
-                    }
-                    form.choice('Unicable Slot', 'uni_scr', uniChId).setRequired(true)
-                    form.choice('Slot Position', 'uni_pos', [
-                        { value: '', label: 'Default: A' },
-                        { value: 'B' },
-                    ])
-                    form.number('Slot Frequency', 'uni_frequency', '950..2150 MHz')
-                        .setRequired(true)
-                        .addValidator(function (value) {
-                            if (value == undefined || value == '') return true
-                            value = Number(value)
-                            return !isNaN(value) && value >= 950 && value < 2150
-                        })
-                } else if (lnbMode == 'unicable_20') {
-                    var uniChId = []
-                    for (var i = 1; i <= 32; ++i) {
-                        uniChId.push({ value: i })
-                    }
-                    form.choice('Unicable Slot', 'uni_scr', uniChId).setRequired(true)
-                    form.choice('Slot Position', 'uni_pos', [
-                        { value: '', label: 'Default: A' },
-                        { value: 'B' },
-                        { value: 'C' },
-                        { value: 'D' },
-                    ])
-                    form.number('Slot Frequency', 'uni_frequency', '950..2150 MHz')
-                        .setRequired(true)
-                        .addValidator(function (value) {
-                            if (value == undefined || value == '') return true
-                            value = Number(value)
-                            return !isNaN(value) && value >= 950 && value < 2150
-                        })
-                }
-            }
-        } else if (adapterTypeBase == 'T') {
-            if (tabId == '') {
-                form.number('Frequency', 'frequency', '1..1000 MHz')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return (
-                            !isNaN(value) &&
-                            ((value > 0 && value < 1e3) || (value > 1e6 && value < 1e9))
-                        )
-                    })
-            }
-            if (tabId == 'advanced') {
-                form.number('PLP ID', 'stream_id', 'Multistream filtering')
-                form.choice('Bandwidth', 'bandwidth', [
-                    { value: '', label: 'Default: Auto' },
-                    { value: '6MHz' },
-                    { value: '7MHz' },
-                    { value: '8MHz' },
-                ])
-                form.choice('Guard', 'guardinterval', [
-                    { value: '', label: 'Default: Auto' },
-                    { value: '1/32' },
-                    { value: '1/16' },
-                    { value: '1/8' },
-                    { value: '1/4' },
-                    { value: '1/128' },
-                    { value: '19/128' },
-                    { value: '19/256' },
-                    { value: 'PN420' },
-                    { value: 'PN595' },
-                    { value: 'PN945' },
-                ])
-                form.choice('Transmit', 'transmitmode', [
-                    { value: '', label: 'Default: Auto' },
-                    { value: '1K' },
-                    { value: '2K' },
-                    { value: '4K' },
-                    { value: '8K' },
-                    { value: '16K' },
-                    { value: '32K' },
-                ])
-                form.choice('Hierarchy', 'hierarchy', [
-                    { value: '', label: 'Default: Auto' },
-                    { value: 'NONE' },
-                    { value: '1' },
-                    { value: '2' },
-                    { value: '4' },
-                ])
-            }
-        } else if (adapterTypeBase == 'C') {
-            if (tabId == '') {
-                form.number('Frequency', 'frequency', '80..1000 MHz')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return (
-                            !isNaN(value) &&
-                            ((value >= 80 && value < 1e3) || (value >= 8e7 && value < 1e9))
-                        )
-                    })
-                form.number('Symbolrate', 'symbolrate', '1000..10000 Kbaud')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return !isNaN(value) && value > 1e3 && value < 1e4
-                    })
-            }
-            if (tabId == 'advanced') {
-                form.choice('FEC', 'fec', dvbFec)
-            }
-        } else if (adapterTypeBase == 'ATSC') {
-            if (tabId == '') {
-                form.number('Frequency', 'frequency', '0..1000 MHz')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return (
-                            !isNaN(value) &&
-                            ((value > 0 && value < 1e3) || (value > 1e6 && value < 1e9))
-                        )
-                    })
-            }
-        } else if (adapterTypeBase == 'ISDBT') {
-            if (tabId == '') {
-                form.number('Frequency', 'frequency', '0..1000 MHz')
-                    .setRequired()
-                    .addValidator(function (value) {
-                        value = Number(value)
-                        return (
-                            !isNaN(value) &&
-                            ((value > 0 && value < 1e3) || (value > 1e6 && value < 1e9))
-                        )
-                    })
-            }
-            if (tabId == 'advanced') {
-                form.choice('Bandwidth', 'bandwidth', [
-                    { value: '', label: 'Default: Auto' },
-                    { value: '6MHz' },
-                    { value: '7MHz' },
-                    { value: '8MHz' },
-                ])
-            }
-        }
-        if (adapterType && tabId == 'advanced') {
-            form.input(
-                'Timeout',
-                'timeout',
-                'Delay in seconds before check DVR errors. Default: 120 sec',
-            )
-            form.checkbox('Disable Adapter restart on errors', 'no_restart')
-            form.input('DDCI', 'ddci', 'Bind adapter to the DigitalDevices CI (deprecated. use CI)')
-            form.input('CI', 'ci', 'Bind adapter to the DigitalDevices or TBS CI')
-            form.input('CI Device', 'ci_device', 'CI device number. Default: 0')
-            form.input('CI Bitrate', 'ci_bitrate', 'TBS CI bitrate in MBit/s. Default: 70')
-            form.input('FE Device', 'fe_device', 'FE device number. Default: 0')
-            form.input('BISS', 'biss', 'Descramble an entire transponder').addValidator(
-                validateBiss,
-            )
-            form.number('DD BBFrame Mode', 'bbframe', 'BBFrame Mode for DigitalDevices DVB')
-            form.checkbox('DVB API v3', 'dvbapi3')
-            form.checkbox('Budget Mode. Disable hardware PID filtering', 'budget')
-            form.number('Buffer Size', 'buffer_size', 'Receiving buffer size in Mb. Default: 64')
-            form.input(
-                'CA Delay',
-                'ca_pmt_delay',
-                'Delay before initialize CA module. Default: 20 sec',
-            )
-            if (isSatIp) form.input('SAT>IP Pids', 'satip_pids', 'Default: all')
-        }
-        var serialize = function () {
-            if (self.scope.get('$remove')) {
-                return { remove: true }
-            }
-            var data = self.scope.serialize()
-            if (!data.id) data.id = appHost.makeUid('dvb_tune')
-            if (!data.diseqc) delete data['diseqc_mode']
-            return data
-        }
-        var apply = function (streams, cam) {
-            if (!isSatIp && !virtual) {
-                const adapter = appHost.sysinfo.dvb_list[self.scope.get('$adapter')]
-                const settings = appHost.config.settings || {}
-                if (settings.dvb_bind_by_mac && adapter.mac) {
-                    self.scope.set('adapter')
-                    self.scope.set('device')
-                    self.scope.set('mac', adapter.mac)
-                } else {
-                    self.scope.set('adapter', adapter.adapter)
-                    self.scope.set('device', adapter.device)
-                    self.scope.set('mac')
-                }
-            }
-            var data = serialize()
-            $.forEach(streams, function (s) {
-                s.enable = true
-                s.type = 'spts'
-                s.id = appHost.makeUid('make_stream')
-                var x = 'dvb://' + data.id + '#pnr=' + s.pnr
-                if (cam) x += cam == true ? '&cam' : '&cam=' + cam
-                s.input = [x]
-                delete s.pnr
-            })
-            appHost.request(
-                {
-                    cmd: 'set-adapter',
-                    gid: appHost.config.gid,
-                    id: adapterId,
-                    adapter: data,
-                    scan: streams,
-                },
-                function () {
-                    self.remove()
-                },
-                function () {
-                    $.err({
-                        title: 'Failed to save adapter',
-                    })
-                },
-            )
-        }
-
-        form.hr()
-
-        var btnApply = $.element
-            .button('Apply')
-            .addClass(self.scope.get('$remove') ? 'danger' : 'submit')
-            .on('click', function () {
-                if (!self.scope.get('$remove') && !self.scope.validate()) {
-                    $.err({
-                        title: 'Form has errors',
-                    })
-                } else {
-                    apply()
-                }
-            })
-
-        var btnScan = $.element.button('Scan').on('click', function () {
-            if (!self.scope.validate()) {
-                $.err({
-                    title: 'Form has errors',
-                })
-            } else {
-                AdaptersModule.startScan.call(self, hostId, apply)
-            }
-        })
-
-        if (adapterId != '-' && tabId == '') {
-            form.checkbox('Remove', '$remove')
-                .setDanger()
-                .on('change', function () {
-                    if (this.checked) btnApply.removeClass('submit').addClass('danger')
-                    else btnApply.removeClass('danger').addClass('submit')
-                })
-        }
-
-        var btnCancel = $.element.button('Cancel').on('click', function () {
-            self.remove()
-        })
-
-        form.submit().addChild(btnApply, btnScan, btnCancel)
-    }
-
-    AdaptersModule.modal = function (host, aid) {
-        var scope
-        if (aid == '-') {
-            scope = { enable: true }
-        } else {
-            var a = MainModule.adapters[host + '/' + aid]
-            if (!a) {
-                $.err({ text: 'Adapter ' + aid + ' on ' + host + ' not found' })
-                return
-            }
-            scope = $.clone(a.$config)
-        }
-
-        $.modal().bindScope(render, scope, host, aid)
-    }
-
-    app.modules.push(AdaptersModule)
-})()
-
 /* sessions.js */
 
 ;(function () {
@@ -7197,7 +5838,6 @@ $(function () {
             { value: '-', label: '---', disabled: true },
             { value: '$type', label: 'Type' },
             { value: '$host', label: 'Servers' },
-            { value: '$dvb', label: 'Adapter' },
             { value: '-', label: '---', disabled: true },
         ]
         $.forEach(appHost.config.categories, function (c) {
@@ -7715,21 +6355,19 @@ $(function () {
                     .dataOrder(orderNumber),
             ),
         )
-        var auth_enable = appHost.config.auth && !!appHost.config.auth.enable
-        if (auth_enable) {
-            header.firstChild.addChild(
-                $.element('th')
-                    .setText('IP')
-                    .setStyle('width', '150px')
-                    .addAttr('data-order', 'on')
-                    .dataOrder(orderNumber),
-                $.element('th')
-                    .setText('Expiration')
-                    .setStyle('width', '150px')
-                    .addAttr('data-order', 'on')
-                    .dataOrder(orderNumber),
-            )
-        }
+        header.firstChild.addChild(
+            $.element('th').setText('Token').setStyle('width', '180px').dataOrder(orderString),
+            $.element('th')
+                .setText('IP')
+                .setStyle('width', '150px')
+                .addAttr('data-order', 'on')
+                .dataOrder(orderNumber),
+            $.element('th')
+                .setText('Expiration')
+                .setStyle('width', '150px')
+                .addAttr('data-order', 'on')
+                .dataOrder(orderNumber),
+        )
         $.forEach(SettingsUsersModule.modules, function (module) {
             if (module.renderHeader) module.renderHeader(header.firstChild)
         })
@@ -7749,18 +6387,15 @@ $(function () {
                     $.element('td')
                         .addAttr('data-value', u.created)
                         .setText(time2ddmmmyyyy(u.created)),
-                )
-                .on('click', function () {
-                    SettingsUsersModule.openConfig(login)
-                })
-            if (auth_enable) {
-                row.addChild(
-                    $.element('td').addAttr('data-value', ip2num(u.ip)).setText(u.ip),
+                    $.element('td').addClass('monospace').setText(u.token || ''),
+                    $.element('td').addAttr('data-value', ip2num(u.ip)).setText(u.ip || ''),
                     $.element('td')
                         .addAttr('data-value', u.expire)
                         .setText(time2ddmmmyyyy(u.expire)),
                 )
-            }
+                .on('click', function () {
+                    SettingsUsersModule.openConfig(login)
+                })
             $.forEach(SettingsUsersModule.modules, function (module) {
                 if (module.renderItem) module.renderItem(row, u)
             })
@@ -7958,25 +6593,44 @@ $(function () {
         var links
 
         function setLink() {
+            const allowHttp = !!self.scope.get('http_play_stream')
+            const allowHls = !!self.scope.get('http_play_hls')
             const proto = self.scope.get('http_play_disable_tls') ? 'http:' : location.protocol
-            const name = self.scope.get('http_play_playlist_name') || 'playlist'
+            const name = encodeURIComponent(self.scope.get('http_play_playlist_name') || 'playlist')
             const port = self.scope.get('http_play_port') || location.port
-            const url = proto + '//' + location.hostname + ':' + port + '/' + name
+            const portPart = port ? ':' + port : ''
+            const url = proto + '//' + location.hostname + portPart + '/' + name
 
-            links.setHtml(`
-<div><a href="${url}.m3u8" target="_blank">m3u8 playlist (auto format)</a></div>
-<div><a href="${url}.m3u8?ts" target="_blank">m3u8 playlist (HTTP MPEG-TS)</a></div>
-<div><a href="${url}.m3u8?hls" target="_blank">m3u8 playlist (HLS)</a></div>
-<div><a href="${url}.m3u8?udp" target="_blank">m3u8 playlist (UDP)</a></div>
-<div><a href="${url}.xspf" target="_blank">xspf playlist</a></div>
-`)
+            links.empty()
+            if (!allowHttp && !allowHls) {
+                links.addChild(
+                    $.element('div')
+                        .addClass('text-gray')
+                        .setText('Playlists are disabled (enable HTTP or HLS access above)'),
+                )
+                return
+            }
+            const addLink = function (href, label) {
+                links.addChild(
+                    $.element('div').addChild(
+                        $.element('a')
+                            .addAttr('href', href)
+                            .addAttr('target', '_blank')
+                            .setText(label),
+                    ),
+                )
+            }
+            addLink(url + '.m3u8', 'm3u8 playlist (auto format)')
+            if (allowHttp) addLink(url + '.m3u8?ts', 'm3u8 playlist (HTTP MPEG-TS)')
+            if (allowHls) addLink(url + '.m3u8?hls', 'm3u8 playlist (HLS)')
+            addLink(url + '.xspf', 'xspf playlist')
         }
 
-        form.checkbox('Allow HTTP access to all streams', 'http_play_stream')
+        form.checkbox('Allow HTTP access to all streams', 'http_play_stream').on('change', setLink)
         form.checkbox(
             'Allow HLS access to all streams (disables on-demand feature)',
             'http_play_hls',
-        )
+        ).on('change', setLink)
         form.input(
             'HTTP Play Port',
             'http_play_port',
@@ -8247,561 +6901,6 @@ $(function () {
 
     app.modules.push(SettingsAuthOptionsModule)
     app.settings.push(SettingsAuthOptionsModule)
-})()
-
-/* settings-softcam.js */
-
-;(function () {
-    'use strict'
-
-    window.SettingsSoftcamModule = {
-        label: 'Softcam',
-        link: '#/settings-softcam',
-        order: 10,
-    }
-
-    SettingsSoftcamModule.click = function () {
-        app.selectHost(SettingsSoftcamModule.link, '-')
-    }
-
-    SettingsSoftcamModule.run = function () {
-        app.on('set-softcam', function (event) {
-            var hostId = event.host,
-                appHost = app.hosts[hostId],
-                data = event.data
-
-            if (data.gid) {
-                appHost.config.gid = data.gid
-            }
-
-            var sl = appHost.config.softcam
-            var idx = sl == undefined ? -1 : sl.indexOfID(data.softcam.id)
-
-            if (data.softcam.remove && !data.softcam.up) {
-                $.msg({
-                    title: 'Softcam "{0}" removed'.format(sl[idx].name),
-                })
-            }
-
-            if (idx != -1) {
-                sl.splice(idx, 1)
-                if (!sl.length) {
-                    delete appHost.config.softcam
-                }
-            }
-
-            if (!data.softcam.remove) {
-                if (!sl) {
-                    appHost.config.softcam = sl = []
-                }
-                sl.push(data.softcam)
-                $.msg({
-                    title: 'Softcam "{0}" saved'.format(data.softcam.name),
-                })
-            }
-        })
-    }
-
-    SettingsSoftcamModule.renderTest = function () {
-        var modal = this,
-            form = new Form(modal.scope, modal)
-
-        form.input('CaID', 'caid', 'Testing...').addAttr('readonly')
-        if (modal.scope.get('caid') != undefined) {
-            form.input('AU', 'au').addAttr('readonly')
-            form.input('UA', 'ua').addAttr('readonly')
-            var idents = modal.scope.get('idents')
-            if (idents) {
-                form.header('Idents')
-                $.forEach(idents, function (v, k) {
-                    form.input(v.id, 'idents.' + k + '.sa').addAttr('readonly')
-                })
-            }
-        }
-
-        var btnOk = $.element.button('Ok').on('click', function () {
-            modal.remove()
-        })
-
-        form.hr()
-        form.submit().addChild(btnOk)
-    }
-
-    SettingsSoftcamModule.renderStreams = function (hostId, softcamId) {
-        var modal = this,
-            appHost = app.hosts[hostId],
-            form = new Form(modal.scope, modal)
-        var streams = [],
-            allowedInputs = ['dvb', 'udp', 'rtp', 'http']
-
-        $.forEach(appHost.config.make_stream, function (s) {
-            $.forEach(s.input, function (i, k) {
-                i = parseUrl(i)
-                if (allowedInputs.indexOf(i.format) != -1) {
-                    streams.push({
-                        id: hostId + '/' + s.id,
-                        inputId: k,
-                        name: s.name + ' #' + (k + 1),
-                        cam: softcamId === i.cam,
-                    })
-                }
-            })
-        })
-
-        streams.sort(function (a, b) {
-            return a.name.localeCompare(b.name)
-        })
-
-        $.forEach(streams, function (v) {
-            var x = form.checkbox(v.name, '').on('change', function () {
-                var s = $.clone(MainModule.streams[v.id].$config),
-                    i = parseUrl(s.input[v.inputId])
-                if (this.checked) {
-                    i.cam = softcamId
-                } else {
-                    delete i.cam
-                }
-                s.input[v.inputId] = makeUrl(i)
-                var id = v.id.split('/'),
-                    streamId = id.pop(),
-                    hostId = id.pop()
-                app.hosts[hostId].request(
-                    {
-                        cmd: 'set-stream',
-                        id: streamId,
-                        stream: s,
-                    },
-                    function () {},
-                    function () {
-                        $.err({
-                            title: 'Failed to save stream',
-                        })
-                    },
-                )
-            })
-
-            if (v.cam) {
-                x.checked = true
-            }
-        })
-
-        var btnOk = $.element
-            .button('Ok')
-            .addClass('submit')
-            .on('click', function () {
-                modal.remove()
-            })
-
-        form.hr()
-        form.submit().addChild(btnOk)
-    }
-
-    SettingsSoftcamModule.render = function (hostId) {
-        var self = this,
-            object = app.renderInit(),
-            softcamId = self.scope.get('$softcamId'),
-            appHost = app.hosts[hostId],
-            tabId = self.scope.get('$tab') || '',
-            form = new Form(self.scope, object),
-            type = self.scope.get('type')
-        var softcamList = [
-            { value: '-', label: 'New Softcam' },
-            { value: '', label: '---', disabled: true },
-        ]
-        var softcamSortedList = []
-        $.forEach(appHost.config.softcam, function (i) {
-            softcamSortedList.push({
-                value: i.id,
-                label: i.name,
-            })
-        })
-        softcamSortedList.sort(function (a, b) {
-            return a.label.localeCompare(b.label)
-        })
-        softcamList = softcamList.concat(softcamSortedList)
-        form.choice('Softcam', '$softcamId', softcamList).on('change', function () {
-            if (this.value == '-') {
-                app.selectHost(SettingsSoftcamModule.link, '-')
-            } else {
-                $.route(SettingsSoftcamModule.link + '/' + hostId + '/' + this.value)
-            }
-        })
-
-        form.hr()
-        form.tab('$tab', [
-            { label: 'General', id: '' },
-            { label: 'Advanced', id: 'advanced' },
-        ])
-
-        if (tabId == '') {
-            form.input('Name', 'name', 'SoftCAM Name').setRequired()
-            var x = form.input('ID', 'id', 'Unique softcam identifier').addValidator(validateId)
-            if (softcamId != '-') {
-                x.setRequired()
-            }
-            form.choice('Protocol', 'type', [{ value: 'newcamd', label: 'NewCAMd' }])
-
-            if (type == 'newcamd') {
-                form.input('Address', 'host', 'Domain or IP Address').setRequired()
-                form.number('Port', 'port', 'Port').setRequired().addValidator(validatePort)
-                form.input('Login', 'user').setRequired()
-                form.password('Password', 'pass').setRequired()
-            }
-        }
-
-        if (tabId == 'advanced') {
-            if (type == 'newcamd') {
-                form.input('DES Key', 'key', 'Default: 0102030405060708091011121314')
-                form.input('CaID', 'caid', 'Change server CaID. Example: 06B0')
-                form.number('Timeout', 'timeout', 'Default: 8 sec.')
-            }
-
-            form.input('Shift', 'shift', 'Input buffer in ms for decryption delay')
-            form.checkbox('Make new connection for each input', 'split_cam')
-            form.checkbox('Allow EMM if allowed by the server', 'disable_emm')
-                .addAttr('data-true', 'undefined')
-                .addAttr('data-false', 'true')
-            form.number('Skip ECM', 'skip_ecm', 'Ignore first ECM packets')
-        }
-
-        var serialize = function () {
-            if (self.scope.get('$remove')) {
-                return { remove: true }
-            }
-
-            var data = self.scope.serialize()
-            if (!data.id) {
-                data.id = appHost.makeUid('softcam')
-            }
-            return data
-        }
-
-        form.hr()
-
-        var btnApply = $.element
-            .button('Apply')
-            .addClass('submit')
-            .on('click', function () {
-                if (!self.scope.get('$remove') && !self.scope.validate()) {
-                    $.err({
-                        title: 'Form has errors',
-                    })
-                    return
-                }
-
-                var softcam = serialize()
-                appHost.request(
-                    {
-                        cmd: 'set-softcam',
-                        gid: appHost.config.gid,
-                        id: softcamId,
-                        softcam: softcam,
-                    },
-                    function () {
-                        if (softcam.remove) {
-                            app.selectHost(SettingsSoftcamModule.link, '-')
-                        } else if (softcamId != softcam.id) {
-                            setTimeout(() => {
-                                $.route(
-                                    SettingsSoftcamModule.link + '/' + hostId + '/' + softcam.id,
-                                )
-                            }, 200)
-                        } else {
-                            self.scope.reset()
-                        }
-                    },
-                    function () {
-                        $.err({
-                            title: 'Failed to save softcam',
-                        })
-                    },
-                )
-            })
-
-        var btnTest = $.element.button('Test').on('click', function () {
-            if (!self.scope.validate()) {
-                $.err({
-                    title: 'Form has errors',
-                })
-                return
-            }
-            var modal = $.modal().bindScope(SettingsSoftcamModule.renderTest, {})
-            appHost.request(
-                {
-                    cmd: 'test-softcam',
-                    config: serialize(),
-                },
-                function (data) {
-                    if (data.error) {
-                        modal.remove()
-                        $.err({
-                            title: 'Softcam test failed',
-                            text: data.error,
-                        })
-                    } else {
-                        data.info.caid = data.info.caid.toHex(4)
-                        data.info.au = data.info.au ? 'YES' : 'NO'
-                        modal.scope.reset(data.info)
-                    }
-                },
-                function () {
-                    modal.remove()
-                    $.err({
-                        title: 'Softcam test failed',
-                    })
-                },
-            )
-        })
-
-        var btnClone = $.element.button('Clone').on('click', function () {
-            var data = self.scope.serialize()
-            data.name = (data.name || '') + ' (clone)'
-            if (data.id != undefined) {
-                delete data.id
-            }
-            SettingsSoftcamModule.softcamClone = data
-            app.selectHost(SettingsSoftcamModule.link, '-')
-        })
-
-        var btnStreams = $.element.button('Streams').on('click', function () {
-            $.modal().bindScope(SettingsSoftcamModule.renderStreams, {}, hostId, softcamId)
-        })
-
-        if (softcamId != '-') {
-            if (tabId == '') {
-                form.checkbox('Remove Softcam', '$remove')
-                    .setDanger()
-                    .on('change', function () {
-                        if (this.checked) {
-                            btnApply.removeClass('submit').addClass('danger')
-                        } else {
-                            btnApply.removeClass('danger').addClass('submit')
-                        }
-                    })
-            }
-        } else {
-            btnClone.setDisabled(true)
-            btnStreams.setDisabled(true)
-        }
-
-        form.submit().addChild(btnApply, btnTest, btnClone, btnStreams)
-    }
-
-    SettingsSoftcamModule.init = function () {
-        var scope,
-            x = location.hash.slice(SettingsSoftcamModule.link.length + 1).split('/'),
-            softcamId = decodeURIComponent(x.pop()),
-            hostId = x.pop(),
-            appHost = app.hosts[hostId]
-
-        if (!appHost) {
-            $.route(SettingsSoftcamModule.link)
-            return
-        }
-
-        if (softcamId == '-') {
-            if (SettingsSoftcamModule.softcamClone) {
-                scope = SettingsSoftcamModule.softcamClone
-                delete SettingsSoftcamModule.softcamClone
-            } else {
-                scope = { name: '', type: 'newcamd' }
-            }
-        } else {
-            var idx = appHost.config.softcam ? appHost.config.softcam.indexOfID(softcamId) : -1
-            if (idx == -1) {
-                $.route(SettingsSoftcamModule.link)
-                return
-            }
-
-            scope = $.clone(appHost.config.softcam[idx])
-        }
-
-        scope.$softcamId = softcamId
-        $.body.bindScope(SettingsSoftcamModule.render, scope, hostId)
-    }
-
-    app.modules.push(SettingsSoftcamModule)
-    app.settings.push(SettingsSoftcamModule)
-})()
-
-/* settings-cas.js */
-
-;(function () {
-    'use strict'
-
-    window.SettingsCasModule = {
-        label: 'CAS',
-        link: '#/settings-cas',
-        order: 11,
-    }
-
-    SettingsCasModule.click = function () {
-        app.selectHost(SettingsCasModule.link, '-')
-    }
-
-    SettingsCasModule.run = function () {
-        app.on('set-cas', function (event) {
-            var hostId = event.host,
-                appHost = app.hosts[hostId],
-                data = event.data
-            if (data.gid) appHost.config.gid = data.gid
-            var sl = appHost.config.cas
-            var idx = sl == undefined ? -1 : sl.indexOfID(data.cas.id)
-            if (data.cas.remove && !data.cas.up) {
-                $.msg({ title: 'CAS "{0}" removed'.format(sl[idx].name) })
-            }
-            if (idx != -1) {
-                sl.splice(idx, 1)
-                if (!sl.length) delete appHost.config.cas
-            }
-            if (!data.cas.remove) {
-                if (!sl) appHost.config.cas = sl = []
-                sl.push(data.cas)
-                $.msg({ title: 'CAS "{0}" saved'.format(data.cas.name) })
-            }
-        })
-    }
-
-    SettingsCasModule.render = function (hostId) {
-        var self = this,
-            object = app.renderInit(),
-            casId = self.scope.get('$casId'),
-            appHost = app.hosts[hostId],
-            form = new Form(self.scope, object),
-            advanced = self.scope.get('$advanced') == true
-        var casList = [
-            { value: '-', label: 'New CAS' },
-            { value: '', label: '---', disabled: true },
-        ]
-        var casSortedList = []
-        $.forEach(appHost.config.cas, function (i) {
-            casSortedList.push({ value: i.id, label: i.name })
-        })
-        casSortedList.sort(function (a, b) {
-            return a.label.localeCompare(b.label)
-        })
-        casList = casList.concat(casSortedList)
-        form.choice('CAS', '$casId', casList).on('change', function () {
-            if (this.value == '-') app.selectHost(SettingsCasModule.link, '-')
-            else $.route(SettingsCasModule.link + '/' + hostId + '/' + this.value)
-        })
-        form.hr()
-        form.input('Name', 'name', 'CAS Name').setRequired()
-        form.input('Super CAS ID (hex)', 'super_cas_id', '00000000')
-            .setRequired()
-            .addValidator(validateHex)
-            .addValidator(function (value) {
-                return !value || value.length == 8
-            })
-        form.checkbox('Start Stream ID with 1', 'first_stream_id')
-        form.hr()
-        form.input('ECMG Channel ID', 'ecmg_channel_id')
-            .setRequired()
-            .addValidator(function (value) {
-                if (value == undefined || value == '') return true
-                value = Number(value)
-                return !isNaN(value) && value >= 0 && value <= 65535
-            })
-        form.input('ECMG Address', 'ecmg_host').setRequired()
-        form.input('ECMG Port', 'ecmg_port').setRequired().addValidator(validatePort)
-        form.input('Crypto Period', 'ecmg_cp').setRequired()
-        form.hr()
-        form.choice('EMMG Protocol', 'emmg_protocol', [
-            { value: '', label: 'Default: TCP' },
-            { value: 'udp', label: 'UDP', disabled: true },
-        ])
-        form.number('EMMG Port', 'emmg_port').addValidator(validatePort)
-        form.number('EMM PID', 'emm_pid').setRequired().addValidator(validatePid)
-        form.input('EMM Private Data (hex)', 'emm_data').addValidator(validateHex)
-        form.checkbox('EMM Clone (duplicate EMM packets to all streams)', 'emm_clone')
-        form.hr()
-
-        var serialize = function () {
-            if (self.scope.get('$remove')) return { remove: true }
-            var data = self.scope.serialize()
-            if (!data.id) data.id = appHost.makeUid('cas')
-            return data
-        }
-
-        var btnApply = $.element
-            .button('Apply')
-            .addClass('submit')
-            .on('click', function () {
-                if (!self.scope.get('$remove') && !self.scope.validate()) {
-                    $.err({ title: 'Form has errors' })
-                    return
-                }
-                var cas = serialize()
-                appHost.request(
-                    { cmd: 'set-cas', gid: appHost.config.gid, id: casId, cas: cas },
-                    function () {
-                        if (cas.remove) {
-                            app.selectHost(SettingsCasModule.link, '-')
-                        } else if (casId != cas.id) {
-                            $.route(SettingsCasModule.link + '/' + hostId + '/' + cas.id)
-                        } else {
-                            self.scope.reset()
-                        }
-                    },
-                    function () {
-                        $.err({ title: 'Failed to save CAS' })
-                    },
-                )
-            })
-
-        var btnClone = $.element.button('Clone').on('click', function () {
-            var data = self.scope.serialize()
-            data.name = (data.name || '') + ' (clone)'
-            if (data.id != undefined) delete data.id
-            SettingsCasModule.casClone = data
-            app.selectHost(SettingsCasModule.link, '-')
-        })
-
-        if (casId != '-') {
-            form.checkbox('Remove', '$remove')
-                .setDanger()
-                .on('change', function () {
-                    if (this.checked) btnApply.removeClass('submit').addClass('danger')
-                    else btnApply.removeClass('danger').addClass('submit')
-                })
-        } else {
-            btnClone.setDisabled(true)
-        }
-
-        form.submit().addChild(btnApply, btnClone)
-    }
-
-    SettingsCasModule.init = function () {
-        var scope,
-            x = location.hash.slice(SettingsCasModule.link.length + 1).split('/'),
-            casId = decodeURIComponent(x.pop()),
-            hostId = x.pop(),
-            appHost = app.hosts[hostId]
-        if (!appHost) {
-            $.route(StreamsModule.link)
-            return
-        }
-        if (casId == '-') {
-            if (SettingsCasModule.casClone) {
-                scope = SettingsCasModule.casClone
-                delete SettingsCasModule.casClone
-            } else {
-                scope = { name: '' }
-            }
-        } else {
-            var idx = appHost.config.cas ? appHost.config.cas.indexOfID(casId) : -1
-            if (idx == -1) {
-                $.route(SettingsCasModule.link)
-                return
-            }
-            scope = $.clone(appHost.config.cas[idx])
-        }
-        scope.$casId = casId
-        $.body.bindScope(SettingsCasModule.render, scope, hostId)
-    }
-
-    app.modules.push(SettingsCasModule)
-    app.settings.push(SettingsCasModule)
 })()
 
 /* settings-groups.js */
@@ -9395,58 +7494,6 @@ $(function () {
             $.err({ text: 'Wrong source format. Allowed only: Astra JSON, M3U' })
             return
         }
-        var dvb_tune_map = {}
-        var softcam_map = {}
-        if (data.dvb_tune) {
-            if (!config.dvb_tune) config.dvb_tune = []
-            data.dvb_tune.forEach(function (item) {
-                if (!item.id) {
-                    item.id = appHost.makeUid('dvb_tune')
-                } else if (appHost.config.dvb_tune.indexOfID(item.id) != -1) {
-                    var o = item.id
-                    item.id = appHost.makeUid('dvb_tune')
-                    dvb_tune_map[o] = item.id
-                }
-                if (item.enable == 'false') item.enable == false
-                if (item.enable != false) item.enable = true
-                if (item.tp) {
-                    var x = item.tp.split(':')
-                    if (x.length == 3) {
-                        item.frequency = x[0]
-                        item.polarization = x[1].toUpperCase()
-                        item.symbolrate = x[2]
-                        delete item.tp
-                    }
-                }
-                if (item.lnb) {
-                    var x = item.lnb.split(':')
-                    if (x.length == 3) {
-                        item.lof1 = x[0]
-                        item.lof2 = x[1]
-                        item.slof = x[2]
-                        delete item.lnb
-                    }
-                }
-            })
-            config.dvb_tune = config.dvb_tune.concat(data.dvb_tune)
-        }
-        if (data.softcam) {
-            if (!config.softcam) config.softcam = []
-            data.softcam.forEach(function (item) {
-                if (!item.id) {
-                    item.id = appHost.makeUid('softcam')
-                } else if (appHost.config.softcam.indexOfID(item.id) != -1) {
-                    var o = item.id
-                    item.id = appHost.makeUid('softcam')
-                    softcam_map[o] = item.id
-                }
-                if (item.enable == 'false') item.enable == false
-                if (item.enable != false) item.enable = true
-                if (!item.type) item.type = 'newcamd'
-                if (item.key == '0102030405060708091011121314') delete item.key
-            })
-            config.softcam = config.softcam.concat(data.softcam)
-        }
         if (data.make_stream) {
             if (!config.make_stream) config.make_stream = []
             data.make_stream.forEach(function (item) {
@@ -9456,28 +7503,6 @@ $(function () {
                 if (item.enable == 'false') item.enable == false
                 if (item.enable != false) item.enable = true
                 if (!item.type) item.type = 'spts'
-                if (item.input) {
-                    item.input.forEach(function (o, i) {
-                        o = parseUrl(o)
-                        if (o) {
-                            if (
-                                o.format == 'dvb' &&
-                                !!o.addr &&
-                                dvb_tune_map.hasOwnProperty(o.addr)
-                            ) {
-                                o.addr = dvb_tune_map[o.addr]
-                            }
-                            if (
-                                o.hasOwnProperty('cam') &&
-                                o.cam != true &&
-                                softcam_map.hasOwnProperty(o.cam)
-                            ) {
-                                o.cam = softcam_map[o.cam]
-                            }
-                            item.input[i] = makeUrl(o)
-                        }
-                    })
-                }
             })
             config.make_stream = config.make_stream.concat(data.make_stream)
         }
